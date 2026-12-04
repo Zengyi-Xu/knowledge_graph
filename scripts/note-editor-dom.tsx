@@ -1,7 +1,7 @@
 /**
  * NoteEditor 真实 DOM 交互自测（无头 Chrome + esbuild 打包，报告写进 <pre id="report">）。
  *
- * 覆盖两个回归：
+ * 覆盖主题、插图、flow 布局与本机网页端 PDF 打开降级等回归：
  * 1. 「+ 新建主题…」：Radix Select 关闭时默认把焦点还给触发器，会立刻触发新主题输入框的
  *    blur 把它关掉（输入框一闪即没）—— 修复靠 SelectContent 的 onCloseAutoFocus 拦截。
  * 2. 经典模式插图：粘贴剪贴板图片 → 落盘 attachments/img-<uid>.png（不再是 base64 内嵌），
@@ -16,6 +16,7 @@
 import { createRoot } from 'react-dom/client'
 import { useState } from 'react'
 import { NoteEditor } from '@/components/NoteEditor'
+import { BackupTransferMenu } from '@/components/BackupTransferMenu'
 import { saveNoteImage, resolveNoteImages } from '@/lib/noteImages'
 import type { Note } from '@/types/note'
 
@@ -151,6 +152,122 @@ async function run() {
   const modeTrigger = document.querySelector('[aria-label="编辑模式"]')
   const stickyToolbar = modeTrigger?.closest('.sticky')
   check('编辑工具行不再吸顶（随头部固定）', !stickyToolbar, stickyToolbar?.className.slice(0, 60) ?? '')
+
+  // 8. 应用内全屏：按钮必须改变根容器布局，Esc 退出并恢复页面滚动
+  const fullscreenButton = document.querySelector<HTMLButtonElement>('[aria-label="全屏查看和编辑"]')
+  const editorRoot = fullscreenButton?.closest<HTMLElement>('[data-note-editor-root]')
+  check('全屏按钮与编辑器根节点存在', Boolean(fullscreenButton && editorRoot))
+  fullscreenButton?.click()
+  await sleep(100)
+  check(
+    '点击后编辑器固定覆盖整个视口',
+    editorRoot?.dataset.fullscreen === 'true' && ['fixed', 'inset-0', 'z-50', 'bg-background'].every((name) => editorRoot.classList.contains(name)),
+    editorRoot?.className ?? '',
+  )
+  check('全屏时锁定背景页面滚动', document.body.style.overflow === 'hidden', document.body.style.overflow)
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+  await sleep(100)
+  check('Esc 退出全屏并恢复页面滚动', editorRoot?.dataset.fullscreen === 'false' && !editorRoot.classList.contains('fixed') && document.body.style.overflow !== 'hidden')
+
+  // 9. 本机网页端能读附件、但没有系统打开接口：顶部「本地 PDF」改走应用内全屏阅读
+  ;(window as unknown as Record<string, unknown>).knowledgeGraphDesktop = {
+    isElectron: false,
+    isLocalWeb: true,
+    readAttachment: async () => null,
+    writeAttachment: async () => ({ error: null }),
+  }
+  const literature: Note = {
+    id: 'lit1',
+    title: '网页端 PDF 文献',
+    type: 'literature',
+    grade: '',
+    tags: [],
+    content: '',
+    createdAt: 1,
+    updatedAt: 1,
+    literature: { authors: [], venue: '', year: '', doi: '', citekey: '', attachments: ['pdf1'], collections: [] },
+  }
+  let readPdfId = ''
+  const pdfRoot = document.createElement('div')
+  document.body.appendChild(pdfRoot)
+  createRoot(pdfRoot).render(
+    <NoteEditor
+      note={literature}
+      allNotes={[literature]}
+      onChange={() => {}}
+      onDelete={() => {}}
+      onOpenNote={() => {}}
+      onCreateNote={() => {}}
+      onReadPdf={(id) => { readPdfId = id }}
+    />,
+  )
+  await sleep(600)
+  const localPdfButton = [...pdfRoot.querySelectorAll('button')].find((button) => button.textContent?.trim() === '本地 PDF')
+  check('本机网页端渲染本地 PDF 按钮', Boolean(localPdfButton))
+  localPdfButton?.click()
+  await sleep(100)
+  check('无系统打开接口时改走应用内阅读器', readPdfId === 'lit1', readPdfId)
+
+  // 10. 内置 AI 暂时撤下：历史数据保留，但编辑器不再暴露 AI 或研究追问入口
+  const summaryRoot = document.createElement('div')
+  document.body.appendChild(summaryRoot)
+  const summary: Note = { ...note('ai-summary', '历史汇总', []), type: 'summary', aiGenerated: true }
+  createRoot(summaryRoot).render(
+    <NoteEditor
+      note={summary}
+      allNotes={[summary]}
+      onChange={() => {}}
+      onDelete={() => {}}
+      onOpenNote={() => {}}
+      onCreateNote={() => {}}
+    />,
+  )
+  await sleep(500)
+  check('汇总页不显示 AI 更新或来源说明', !summaryRoot.textContent?.includes('AI'))
+  check('桌面编辑器不显示研究追问入口', !summaryRoot.querySelector('[aria-label="研究追问"]'))
+  summaryRoot.remove()
+
+  const transferRoot = document.createElement('div')
+  document.body.appendChild(transferRoot)
+  createRoot(transferRoot).render(
+    <BackupTransferMenu
+      onSaveToSyncFile={() => {}}
+      onChooseSyncFile={() => {}}
+      onReloadFromJson={() => {}}
+      onImportJson={() => {}}
+      onImportMd={() => {}}
+      onExportJson={() => {}}
+    />,
+  )
+  await sleep(300)
+  check('备份工具不显示 AI 统筹入口', !transferRoot.textContent?.includes('AI') && ![...transferRoot.querySelectorAll('button')].some((button) => button.title.includes('AI')))
+  check('备份与导入导出按钮仍保留', Boolean(transferRoot.querySelector('[title="导出备份（JSON）"]')))
+  transferRoot.remove()
+
+  // 11. 关系抽屉在编辑停顿后刷新反链，连续输入期间不反复扫全库
+  const { NoteRelations } = await import('@/components/NoteRelations')
+  const relationRoot = document.createElement('div')
+  document.body.appendChild(relationRoot)
+  const target = note('target', '关系目标', [])
+  const source = note('source', '来源笔记', [])
+  let publishRelations: (notes: Note[]) => void = () => {}
+  function RelationsFixture() {
+    const [pool, setPool] = useState([target, source])
+    publishRelations = setPool
+    return <NoteRelations open note={target} allNotes={pool} onClose={() => {}} onOpenNote={() => {}} onJumpHeading={() => {}} />
+  }
+  createRoot(relationRoot).render(<RelationsFixture />)
+  await sleep(400)
+  check('关系抽屉初始没有反链', !relationRoot.querySelector('section')?.querySelector('ul'))
+  publishRelations([target, { ...source, content: '新链接 [[关系目标]]', updatedAt: 2 }])
+  await sleep(100)
+  check('连续编辑时反链扫描有防抖', !relationRoot.querySelector('section')?.querySelector('ul'))
+  await sleep(350)
+  check('新增链接后反链自动出现', Boolean([...relationRoot.querySelectorAll('section ul button')].some((button) => button.textContent?.includes('来源笔记'))))
+  publishRelations([target, { ...source, content: '链接已经移除', updatedAt: 3 }])
+  await sleep(400)
+  check('移除链接后反链自动消失', !relationRoot.querySelector('section')?.querySelector('ul'))
+  relationRoot.remove()
 }
 
 run()

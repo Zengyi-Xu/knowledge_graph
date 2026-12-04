@@ -63,6 +63,7 @@ function mk(title: string, extra: Partial<Note> = {}): Note {
     content: extra.content ?? '正文',
     createdAt,
     updatedAt: extra.updatedAt ?? createdAt + 1000,
+    ...(extra.aiGenerated ? { aiGenerated: true } : {}),
     ...(extra.literature ? { literature: extra.literature } : {}),
   }
 }
@@ -224,6 +225,16 @@ async function main() {
     ])
     assert.deepEqual(requiredCapabilitiesFor(mk('普通笔记')), [])
     assert.deepEqual(requiredCapabilitiesFor(litNote()), ['zoteroKeys', 'localPdf'])
+  })
+  await check('AI 来源字段也受写入门禁保护，旧客户端不能静默抹掉', () => {
+    const generated = mk('AI 汇总', { type: 'summary', grade: '', aiGenerated: true })
+    assert.deepEqual(requiredCapabilitiesFor(generated), ['aiGenerated'])
+    const text = toMarkdown(generated)
+    assert.match(text, /^aiGenerated: true$/m)
+    assert.match(text, /^requiredCapabilities: \["aiGenerated"\]$/m)
+    const verdict = checkWriteGate(readDeclaration(text), OLD_WRITER)
+    assert.equal(verdict.writable, false)
+    assert.deepEqual(verdict.missingCapabilities, ['aiGenerated'])
   })
   await check('声明能自己读回来（往返）', () => {
     const text = `---\nformat: kaust-kg-note\n${declarationLines(litNote()).join('\n')}\nid: "lit-1"\n---\n\n正文`

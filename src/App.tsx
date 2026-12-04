@@ -12,7 +12,10 @@ import type { Filters } from '@/components/GraphView'
 import { makeCitekey } from '@/lib/citekey'
 import { toLiteratureMeta } from '@/lib/literatureMeta'
 import type { ImportedLit } from '@/lib/literature'
-import type { ZoteroSyncUpdate } from '@/lib/zoteroSync'
+import type { ZoteroImportPlan } from '@/lib/zoteroImport'
+import { addPdfDataToVault, attachmentsSupported } from '@/lib/attachments'
+import { downloadOpenAccessPdf } from '@/lib/openAccessPdf'
+import { downloadLiteraturePdfs } from '@/lib/literaturePdfDownload'
 import { ConflictDialog } from '@/components/ConflictDialog'
 import { FolderMoveDialog } from '@/components/FolderMoveDialog'
 import { DataSafetyStatus } from '@/components/DataSafetyStatus'
@@ -65,31 +68,11 @@ const GraphView = lazy(() => import('@/components/GraphView').then((m) => ({ def
 const LiteratureView = lazy(() => import('@/components/LiteratureView').then((m) => ({ default: m.LiteratureView })))
 const CitationsView = lazy(() => import('@/components/CitationsView').then((m) => ({ default: m.CitationsView })))
 const PdfReadingWorkspace = lazy(() => import('@/components/PdfReadingWorkspace').then((m) => ({ default: m.PdfReadingWorkspace })))
-const AiPanel = lazy(() => import('@/components/AiPanel').then((m) => ({ default: m.AiPanel })))
 // 笔记正文（预览 + 编辑）整条链都按需加载：Markdown 渲染、主题 CSS、md/tex 解析器、编辑器
 // 都跟着它走，入口 chunk 不再为「还没打开笔记」的首页付费（预算见 docs/BUNDLE_BUDGET.md）
 const NoteEditor = lazy(() => import('@/components/NoteEditor').then((m) => ({ default: m.NoteEditor })))
 
 type View = 'notes' | 'graph' | 'both' | 'literature' | 'citations'
-
-const AI_LOG_KEY = 'ai-log-v1'
-interface AiLogEntry {
-  at: number
-  applied: number
-  created: number
-  updated: number
-}
-
-/** AI 运行日志（脱敏：时间/条数，不含内容不含 key），失败不阻塞 */
-function appendAiLog(entry: AiLogEntry) {
-  try {
-    const list = JSON.parse(readSetting(AI_LOG_KEY) ?? '[]') as AiLogEntry[]
-    list.unshift(entry)
-    writeSetting(AI_LOG_KEY, JSON.stringify(list.slice(0, 50)))
-  } catch {
-    /* 日志失败静默 */
-  }
-}
 
 export default function App() {
   const api = useNotes()
@@ -97,8 +80,12 @@ export default function App() {
   const loadingRef = useRef(true)
   loadingRef.current = !hydrated || Boolean(vault.loading) || vault.conflicts > 0
   const requireFullLibrary = () => {
+    if (vault.gate.readOnly) {
+      toast.error('笔记目录以只读方式打开，请升级客户端后再导入、同步或下载附件')
+      return false
+    }
     if (!loadingRef.current) return true
-    toast.info('请等待笔记库加载完成，并处理文件冲突后再导入、导出或同步全库')
+    toast.info('请等待笔记库加载完成，并处理文件冲突后再导入、导出、同步或批量下载')
     return false
   }
   // 启动默认进「并列」视图（图谱 + 笔记同屏），不再默认单栏「笔记」
@@ -120,8 +107,6 @@ export default function App() {
   const [listOpen, setListOpen] = useState(() => readSetting('list-open-v1') !== '0')
   const [filters, setFilters] = useState<Filters>({ types: new Set(), grades: new Set(), tags: new Set(), search: '' })
   const [syncPath, setSyncPath] = useState(() => readSetting(SYNC_PATH_KEY) ?? '')
-  const [aiOpen, setAiOpen] = useState(false)
-  const [aiTask, setAiTask] = useState<import('@/lib/aiPrompts').AiTask | null>(null)
   const [autoSync, setAutoSync] = useState(() => readSetting(AUTO_SYNC_KEY) === '1')
   const [physics, setPhysics] = useState<GraphPhysics>(() => loadPhysics())
   const [syncing, setSyncing] = useState(false)
@@ -277,6 +262,10 @@ export default function App() {
   }, [isMobile, view, activeId])
 
   const createNote = (title?: string) => {
+    if (vault.gate.readOnly) {
+      toast.error('笔记目录以只读方式打开，请升级客户端后再新建笔记')
+      return null
+    }
     if (!hydrated) {
       toast.info('正在读取笔记目录，请等待普通笔记出现后再新建')
       return null
@@ -289,8 +278,52 @@ export default function App() {
     return n
   }
 
-  /** 文献导入：逐条创建 literature 笔记，citekey 撞名自动追加后缀 */
-  const importLiterature = (items: ImportedLit[]) => {
+  const downloadMissingPdfs = async (candidates: Note[], includeSkipped = false) => {
+    let toastId: string | number | undefined
+    const report = await downloadLiteraturePdfs(candidates, {
+      download: (note) => {
+        const lit = note.literature!
+        return downloadOpenAccessPdf({ title: note.title, doi: lit.doi, venue: lit.venue, year: lit.year })
+      },
+      save: async (note, pdf) => {
+        const attachmentId = await addPdfDataToVault(pdf.data, pdf.name)
+        const latest = notesRef.current.find((item) => item.id === note.id)?.literature ?? note.literature!
+        api.updateNote(note.id, { literature: { ...latest, attachments: [...latest.attachments, attachmentId] } })
+      },
+      onProgress: (completed, total) => {
+        const message = `正在下载文献 PDF：已处理 ${completed}/${total} 篇…`
+        if (toastId === undefined) toastId = toast.loading(message)
+        else toast.loading(message, { id: toastId })
+      },
+    })
+    if (toastId !== undefined) toast.dismiss(toastId)
+    if (!includeSkipped && !report.attempted) return report
+
+    const summary = [
+      `新下载 ${report.downloaded} 份`,
+      report.alreadyAvailable ? `已有本机 PDF ${report.alreadyAvailable} 篇` : '',
+      report.notFound ? `未找到可访问全文 ${report.notFound} 篇` : '',
+      report.noSource ? `缺少可检索题名或标识 ${report.noSource} 篇` : '',
+      report.failed ? `下载或保存失败 ${report.failed} 篇` : '',
+    ].filter(Boolean).join('；')
+    const message = includeSkipped ? `选中的 ${report.selected} 篇文献已处理` : 'PDF 下载完成'
+    if (includeSkipped && report.selected === report.alreadyAvailable) toast.info('选中文献已有本机 PDF，无需下载')
+    else if (report.downloaded) toast.success(message, { description: summary })
+    else toast.warning(message, { description: `${summary}。请检查题名 / DOI、网络或全文访问权限` })
+    return report
+  }
+
+  const downloadSelectedPdfs = async (candidates: Note[]) => {
+    if (!requireFullLibrary()) return
+    if (!attachmentsSupported()) {
+      toastDegraded('vaultAttachments', '无法保存选中文献的 PDF', 'error')
+      return
+    }
+    await downloadMissingPdfs(candidates, true)
+  }
+
+  /** 文献导入：逐条创建 literature 笔记，citekey 撞名自动追加后缀，并尝试下载可访问 PDF */
+  const importLiterature = async (items: ImportedLit[]) => {
     if (!requireFullLibrary()) return
     const existing = new Set(
       notes.filter((n) => n.literature?.citekey).map((n) => n.literature!.citekey),
@@ -311,65 +344,26 @@ export default function App() {
     const lastId = added.at(-1)?.id
     if (lastId) setActiveId(lastId)
     toast.success(`已导入 ${items.length} 篇文献`)
+    await downloadMissingPdfs(added)
   }
 
-  /** 应用 Zotero 同步计划：合并 collections、追加新标签、刷新 Zotero key 与 PDF 状态 */
-  const applyZoteroSync = (updates: ZoteroSyncUpdate[]) => {
+  /** 应用 Zotero 全量计划：更新已有笔记、新建缺失文献，并按需补齐可访问 PDF */
+  const applyZoteroSync = async (plan: ZoteroImportPlan, downloadPdfs: boolean) => {
     if (!requireFullLibrary()) return
-    const byId = new Map(notes.map((n) => [n.id, n]))
+    const byId = new Map(plan.notes.map((note) => [note.id, note]))
+    const created = plan.createdIds.map((id) => byId.get(id)).filter((note): note is Note => Boolean(note))
+    const added = api.createNotes(created)
     const patches: { id: string; patch: Partial<Note> }[] = []
-    for (const u of updates) {
-      const note = byId.get(u.noteId)
-      if (!note || !note.literature) continue
-      patches.push({ id: u.noteId, patch: {
-        tags: [...new Set([...note.tags.filter((tag) => !u.tagsToRemove.includes(tag)), ...u.tagsToAdd])],
-        literature: {
-          ...note.literature,
-          collections: u.collections,
-          zoteroKey: u.zoteroKey,
-          zoteroKeys: u.zoteroKeys,
-          zoteroPdfCount: u.zoteroPdfCount,
-          zoteroAvailablePdfCount: u.zoteroAvailablePdfCount,
-        },
-      } })
+    for (const id of plan.updatedIds) {
+      const note = byId.get(id)
+      if (note) patches.push({ id, patch: { title: note.title, tags: note.tags, literature: note.literature } })
     }
     api.updateNotes(patches)
-    toast.success(`已同步 ${patches.length} 篇文献的分类与标签`)
-  }
-
-  /**
-   * AI 统筹：应用确认后的 operations。
-   * create 走 createNote；update/retag 按 id 或标题定位后 updateNote。
-   * 运行日志写 localStorage（脱敏：只记任务、模型、条数）。
-   */
-  const applyAiOps = (ops: import('@/lib/aiOps').AiOperation[]) => {
-    if (!requireFullLibrary()) return
-    const byId = new Map(notes.map((n) => [n.id, n]))
-    const byTitle = new Map(notes.map((n) => [n.title.trim(), n]))
-    let created = 0
-    let updated = 0
-    for (const op of ops) {
-      if (op.type === 'create') {
-        api.createNote({ title: op.title, type: op.noteType, grade: '', tags: op.tags, content: op.content })
-        created++
-        continue
-      }
-      const target = (op.id && byId.get(op.id)) || (op.title && byTitle.get(op.title.trim()))
-      if (!target) continue
-      if (op.type === 'retag') {
-        const next = new Set(target.tags)
-        for (const t of op.addTags) next.add(t)
-        for (const t of op.removeTags) next.delete(t)
-        api.updateNote(target.id, { tags: [...next] })
-      } else {
-        api.updateNote(target.id, {
-          ...(op.content !== undefined ? { content: op.content } : {}),
-          ...(op.tags ? { tags: op.tags } : {}),
-        })
-      }
-      updated++
+    toast.success(`Zotero 同步完成：新建 ${added.length} 篇，更新 ${patches.length} 篇`)
+    if (downloadPdfs) {
+      const existing = plan.notes.filter((note) => !plan.createdIds.includes(note.id))
+      await downloadMissingPdfs([...added, ...existing])
     }
-    appendAiLog({ at: Date.now(), applied: ops.length, created, updated })
   }
 
   const exportJson = () => {
@@ -524,17 +518,6 @@ export default function App() {
     },
     [syncPath, setBaseline],
   )
-
-  /** AI 运行前的硬门槛：先快照到同步文件，失败拒绝运行 */
-  const ensureAiSnapshot = useCallback(async () => {
-    if (!syncPath) {
-      toast.error('AI 运行前需要快照：请先用顶栏「选择同步文件」按钮设置同步文件位置')
-      return false
-    }
-    const ok = await pushToFile(true)
-    if (!ok) toast.error('快照保存失败，已拒绝 AI 运行')
-    return ok
-  }, [syncPath, pushToFile])
 
   /** 比较本地与同步文件：谁改了推谁；两边都改了就开冲突面板 */
   const checkSync = useCallback(async () => {
@@ -775,14 +758,6 @@ export default function App() {
       onReadPdf={openPdfReader}
       onBack={goBack}
       canBack={canBack}
-      onAiUpdate={
-        n.type === 'summary'
-          ? () => {
-              setAiTask({ kind: 'update-summary', noteId: n.id })
-              setAiOpen(true)
-            }
-          : undefined
-      }
       />
     </Suspense>
   )
@@ -867,7 +842,7 @@ export default function App() {
   )
 
   const literatureView = (
-    <LiteratureView notes={notes} activeId={active?.id ?? null} onOpenNote={openNote} onReadPdf={openPdfReader} onImport={importLiterature} onApplySync={applyZoteroSync} />
+    <LiteratureView notes={notes} activeId={active?.id ?? null} onOpenNote={openNote} onReadPdf={openPdfReader} onImport={importLiterature} onApplySync={applyZoteroSync} onDownloadPdfs={downloadSelectedPdfs} />
   )
   const citationsView = (
     <CitationsView notes={notes} onOpenNote={openNote} onGoLiterature={() => setView('literature')} />
@@ -902,7 +877,6 @@ export default function App() {
           onReloadFromJson={() => void reloadFromJson()}
           onImportJson={(file) => void importJson(file)}
           onImportMd={(files) => void importMd(files)}
-          onOpenAi={() => { setAiTask(null); setAiOpen(true) }}
           onExportJson={exportJson}
         />
         <RecentNotesMenu notes={notes} entries={recentNotes} onOpen={openNote} />
@@ -1067,25 +1041,6 @@ export default function App() {
         />
       )}
 
-      {aiOpen && <Suspense fallback={null}><AiPanel
-        open={aiOpen}
-        onClose={() => {
-          setAiOpen(false)
-          setAiTask(null)
-        }}
-        notes={notes}
-        activeNote={active}
-        onOpenNote={(id) => {
-          setAiOpen(false)
-          setAiTask(null)
-          openNote(id)
-        }}
-        ensureSnapshot={ensureAiSnapshot}
-        onApply={applyAiOps}
-        onGoLiterature={() => setView('literature')}
-        initialTask={aiTask}
-      /></Suspense>}
-
       {readingNote && (
         <Suspense fallback={<div className="fixed inset-0 z-[80] flex items-center justify-center bg-background text-sm text-muted-foreground">正在打开 PDF 阅读工作台…</div>}>
           <PdfReadingWorkspace
@@ -1125,7 +1080,7 @@ export default function App() {
             <DialogHeader>
               <DialogTitle>存储与同步</DialogTitle>
               <DialogDescription>
-                笔记保存在这台设备的浏览器本地存储里；本机目录、Zotero、本机 AI 等能力已按环境降级，明细见「环境能力」。
+                笔记保存在这台设备的浏览器本地存储里；本机目录、Zotero 等能力已按环境降级，明细见「环境能力」。
               </DialogDescription>
             </DialogHeader>
             <div className="space-y-2">

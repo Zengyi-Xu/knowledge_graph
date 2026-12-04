@@ -1,5 +1,7 @@
 # 文献分类 · 图谱档位 · 汇总类型 · AI 接口 —— 开发规范
 
+> 当前状态（2026-11-18）：本文 AI 部分是历史设计，不代表现行界面。「AI 统筹 / AI 更新 / 研究追问」入口不恢复；2026-11-11 做过的「研究助手」也已从顶栏与 PDF 工作台撤下，App 不再加载其面板。实现、历史笔记和追问数据仍保留，见 `DEV_MEMORY.md` 第 15 条。
+
 > 前置现状（2026-10-11 晚）：文献功能 Phase 0~3 已合并，**2267 篇文献已导入**，
 > 应用跑在浏览器 localStorage 模式（尚未选 vault）。本文档规划四件事，
 > 分别编号 A~D，按依赖顺序实施，每个阶段独立验收。
@@ -58,7 +60,7 @@ collections: ["硅光/电光调制器", "可见光通信"]   # Zotero 分类路�
 
 ### 验收
 
-- 关闭 Zotero 时一键同步，2267 篇全部匹配或明确报告未匹配清单；
+- Zotero 保持打开或关闭都可一键同步，全部条目匹配或明确报告未匹配清单；
 - 重启应用后 collections/标签完整还原；`test:vault` 增加 frontmatter 往返用例。
 
 ---
@@ -113,9 +115,9 @@ collections: ["硅光/电光调制器", "可见光通信"]   # Zotero 分类路�
 ### 实现
 
 - `NoteType` 增加 `'summary'`（label 汇总，琥珀色 `#e8a34a` 系，区别于现有五色），
-  文件夹 `汇总/`，frontmatter 无新字段（正文就是 Markdown，可 [[双链]] 到文献）。
-- 「汇总」笔记的编辑器顶部多一条提示条：「此笔记由 AI 统筹生成，可人工修订」+
-  「AI 更新」按钮（见 D）。
+  文件夹 `汇总/`；AI 新建或改写正文时 front matter 写 `aiGenerated: true`（正文就是 Markdown，可 [[双链]] 到文献）。
+- 「汇总」笔记的编辑器顶部保留「AI 更新」按钮；只有带 `aiGenerated` 标记的笔记才显示
+  「此笔记由 AI 统筹生成，可人工修订」，手工汇总不显示来源说明。
 - 图谱上汇总节点按类型筛选器自然出现，无需特殊处理。
 
 ### 验收
@@ -178,12 +180,13 @@ collections: ["硅光/电光调制器", "可见光通信"]   # Zotero 分类路�
   operations、不写盘、不要求同步快照；要改笔记仍走任务模板或编辑器。
 - 每次运行任务记录日志（任务、模型、耗时、改动统计），存 `vault/sync/ai-log.json`。
 
-### 模型提供方（2026-10-19）
+### 模型提供方（2026-11-06 更新）
 
 网关在 `electron/aiGateway.cjs`，同时支持：
 
-- `kimi`：Kimi Code 的 anthropic-messages 网关，key 从 `~/.kimi/kimi-claw/openclaw.json`
-  的 `models.providers.kimi-coding` 只读提取。
+- `kimi`（默认）：只读 `$KIMI_CODE_HOME/config.toml`（默认 `~/.kimi-code/config.toml`）的
+  `default_model`、provider 和文件型 OAuth 凭据，与 Kimi Code 走同一 OpenAI 兼容
+  `/chat/completions`；旧 `~/.kimi/kimi-claw/openclaw.json` + anthropic-messages 协议仅作兼容回退。
 - `deepseek`：DeepSeek 官方 OpenAI 兼容接口（`https://api.deepseek.com/chat/completions`）。
   key 优先级：环境变量 `DEEPSEEK_API_KEY` → `~/.zcode/v2/provider_config.json` 的
   `deepseek` provider → `~/.dsh/.credentials.yaml`。模型默认取该 provider 的

@@ -1,16 +1,14 @@
-"""知识图谱网页端的无窗口启动器。
+"""知识图谱唯一启动入口：在 Qt 桌面窗口中运行完整本地网页端。
 
-双击 .pyw 时由 pythonw.exe 执行，不会出现 cmd 窗口，也不经过 Windows
-Script Host。服务输出写入 data/temp/web-server.log；需要实时输出时仍可使用
-同目录的“启动网页端.cmd”。
+双击 .pyw 时由 pythonw.exe 执行，不显示命令行或外部浏览器。
 """
 
 from __future__ import annotations
 
 import os
+import runpy
 import shutil
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -68,17 +66,25 @@ def main() -> int:
             show_error(f"网页端构建失败。请查看日志：\n{log_path}")
             return result.returncode
 
-    command = [node, str(root / "scripts" / "start-local-web.mjs"), *sys.argv[1:]]
     try:
-        with log_path.open("ab", buffering=0) as log:
-            child = subprocess.Popen(
-                command, cwd=root, stdin=subprocess.DEVNULL, stdout=log,
-                stderr=subprocess.STDOUT, startupinfo=startup, creationflags=hidden,
-            )
-            return child.wait()
-    except Exception as error:
-        show_error(f"知识图谱网页端没有成功启动：\n{error}\n\n日志：{log_path}")
+        from PySide6 import QtWebEngineWidgets  # noqa: F401
+    except ImportError:
+        show_error(
+            "缺少 PySide6。请先运行：\n\n"
+            "python -m pip install -r build/web-portable/requirements-qt.txt"
+        )
         return 1
+
+    qt_launcher = root / "build" / "web-portable" / "启动知识图谱-Qt.pyw"
+    qt_log = root / "data" / "temp" / "qt-web-server.log"
+    try:
+        runpy.run_path(str(qt_launcher), run_name="__main__")
+    except SystemExit:
+        raise
+    except Exception as error:
+        show_error(f"知识图谱桌面窗口没有成功启动：\n{error}\n\n日志：{qt_log}")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

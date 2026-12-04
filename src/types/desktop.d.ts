@@ -67,8 +67,10 @@ declare global {
       } | null>
       /** 原生保存对话框选目标路径；取消返回 null */
       chooseSaveAttachment: (defaultName: string) => Promise<string | null>
+      /** 下载并校验 PDF；桌面版可用内嵌浏览器会话通过 JS 挑战并解析全文入口；最大 150 MB */
+      downloadPdf: (url: string) => Promise<{ data: Uint8Array; name: string; url: string }>
 
-      // Zotero：只读同步 zotero.sqlite（需先退出 Zotero 释放锁）
+      // Zotero：只读同步；SQLite 空闲时直读，锁库时自动通过 Zotero 本机只读 API 分页读取
       readZotero: (
         dbPath: string,
       ) => Promise<{
@@ -87,12 +89,12 @@ declare global {
         }[]
       }>
       openZoteroPdf: (dbPath: string, zoteroKey: string, zoteroKeys?: string[]) => Promise<{ path: string }>
-      /** 读取 Zotero key 对应的本地 PDF，供应用内 PDF.js 阅读；最大 150 MB */
+      /** 读取 Zotero key 对应的本地 PDF，供应用内 PDF.js 阅读；锁库时走本机只读 API；最大 150 MB */
       readZoteroPdf: (dbPath: string, zoteroKey: string, zoteroKeys?: string[]) => Promise<{ data: Uint8Array; name: string; path: string }>
       /**
        * 只读读取一篇文献的 Zotero 标注与子笔记（不写 Zotero）。
-       * 附件归属由主进程按书目 key 从数据库解析，渲染端不能指定任意附件路径；
-       * 数据库被占用 / 查询失败会抛错，绝不以「空结果」冒充同步成功。
+       * 附件归属由宿主按书目 key 从 SQLite 或本机只读 API 解析，渲染端不能指定任意附件路径；
+       * 锁库时自动改用本机只读 API；查询或分页失败会抛错，绝不以「空结果」冒充同步成功。
        */
       readZoteroMarkup: (
         dbPath: string,
@@ -100,9 +102,10 @@ declare global {
         zoteroKeys?: string[],
       ) => Promise<ZoteroMarkupBundle>
       /**
-       * Zotero 10+ 本地写入（只增，绝不删改 Zotero 里的对象）：
+       * Zotero 10+ 本地 API（不删除对象）：
        * status 探测本地 API 与 Server ID；authorize 让 Zotero 弹窗授权（密钥只留在宿主进程内存）；
-       * write 把本软件画的高亮批量创建成 attachment 下的 annotation 条目。
+       * write 把本软件画的高亮批量创建成 attachment 下的 annotation 条目；
+       * read-notes / write-note 读取、创建或用对象版本更新条目笔记。
        * 只连 127.0.0.1:23119，不联网；401 时调用方重新 authorize 再试一次即可。
        */
       zoteroLocalApi?: (request: ZoteroLocalApiRequest) => Promise<ZoteroLocalApiResult>
@@ -142,7 +145,7 @@ declare global {
         /** 多轮对话（自由提问用）；必须至少有一条 user 消息 */
         messages?: { role: 'user' | 'assistant'; content: string }[]
         system?: string
-        /** deepseek/ollama 可指定模型；kimi 始终用配置里的模型 */
+        /** 可指定所选提供方已配置的模型；省略时使用 Kimi Code 默认模型 */
         model?: string
         maxTokens?: number
         configPath?: string

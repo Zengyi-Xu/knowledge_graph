@@ -6,14 +6,15 @@
  * 键盘 PageUp/PageDown 与方向键翻页（连续模式下滚动）；单页/双页下滚轮滚到页边自动翻页。
  * 缩放：适应宽度 / 50%~300%；当前页文字搜索。
  *
- * 高亮锚定走 src/lib/pdfAnchor.ts：exact 命中 → prefix+suffix 模糊兜底 → 失效不丢数据。
+ * 高亮锚定走 src/lib/pdfAnchor.ts：exact 命中 → prefix+suffix 模糊兜底；失配时用已保存的 PDF 坐标绘制。
  * 同一条高亮的多个覆盖矩形合并成一条 SVG path 并集绘制（配合 mix-blend-multiply）：
  * 相邻文本行的补偿重叠只会着色一次，不会再叠出深色横带。
  */
+import '@/lib/mapUpsert'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import * as pdfjsLib from 'pdfjs-dist'
+import { getDocument, GlobalWorkerOptions, TextLayer } from 'pdfjs-dist'
 import type { PDFDocumentProxy, PageViewport } from 'pdfjs-dist'
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+import workerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url'
 import {
   ZoomIn,
   ZoomOut,
@@ -21,7 +22,6 @@ import {
   ChevronRight,
   Search,
   Highlighter,
-  Link2,
   ScrollText,
   File,
   Columns2,
@@ -33,11 +33,11 @@ import { Input } from '@/components/ui/input'
 import { readSetting, writeSetting } from '@/lib/env'
 import { buildAnchor, locateAnchor, type TextAnchor } from '@/lib/pdfAnchor'
 import type { PdfAnnotation, PdfAnnotationPosition } from '@/lib/attachments'
-import { formatZoteroTime } from '@/lib/zoteroMarkup'
+import { formatZoteroTime, pdfRectsToViewport } from '@/lib/zoteroMarkup'
 import { buildZoteroSortIndex, countedCharOffset } from '@/lib/zoteroWriteback'
 import './pdfTextLayer.css'
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl
+GlobalWorkerOptions.workerSrc = workerUrl
 
 /** textContent 条目（只取 str） */
 interface TextItemLike {
@@ -57,6 +57,8 @@ const PLACEHOLDER_RATIO = 1.414
 
 const VIEW_MODE_KEY = 'pdf-view-mode-v1'
 const DOUBLE_PARITY_KEY = 'pdf-double-parity-v1'
+const HIGHLIGHT_COLOR_KEY = 'pdf-highlight-color-v1'
+const HIGHLIGHT_COLOR_NAMES = ['黄色', '绿色', '蓝色', '红色', '紫色']
 
 type ViewMode = 'scroll' | 'single' | 'double'
 /** 双页起始奇偶：0 = [1,2] [3,4]…；1 = 封面 [1] 单独，之后 [2,3] [4,5]… */
@@ -71,6 +73,11 @@ function savedParity(): DoubleParity {
   return readSetting(DOUBLE_PARITY_KEY) === '1' ? 1 : 0
 }
 
+function savedHighlightColor(): string {
+  const value = readSetting(HIGHLIGHT_COLOR_KEY) ?? ''
+  return HIGHLIGHT_COLORS.includes(value) ? value : HIGHLIGHT_COLORS[0]
+}
+
 export interface NewAnnotation {
   page: number
   anchor: TextAnchor
@@ -83,6 +90,11 @@ export interface NewAnnotation {
   sortIndex?: string
 }
 
+export interface NewQuote {
+  page: number
+  anchor: TextAnchor
+}
+
 interface Props {
   data: Uint8Array
   annotations: PdfAnnotation[]
@@ -93,8 +105,8 @@ interface Props {
   onExportAnnotation: (a: PdfAnnotation) => void
   /** 只读的 Zotero 标注：在 Zotero 里定位到条目 */
   onOpenInZotero?: (zoteroKey: string) => void
-  /** 把当前选区保存为高亮并插入一条可返回 PDF 原文的笔记链接 */
-  onLinkSelection?: (a: NewAnnotation) => void
+  /** 每次完成划选都记录原文，与高亮开关无关 */
+  onSelectQuote?: (quote: NewQuote) => void
   /** 外层请求定位某条标注；阅读器会跳页并短暂强调 */
   focusAnnotationId?: string | null
 }
@@ -104,16 +116,6 @@ interface Rect {
   top: number
   width: number
   height: number
-}
-
-interface PaletteState {
-  page: number
-  x: number
-  y: number
-  anchor: TextAnchor
-  position?: PdfAnnotationPosition
-  pageLabel?: string
-  sortIndex?: string
 }
 
 interface ActiveState {
@@ -175,18 +177,68 @@ function rectsForRange(textLayer: HTMLElement, start: number, end: number): Rect
       // glyph rect，按间隙阈值合并会留下截图中那种竖直白缝。
       if (previous) {
         const right = Math.max(previous.left + previous.width, rect.left + rect.width)
+        const bottom = Math.max(previous.top + previous.height, rect.top + rect.height)
         previous.left = Math.min(previous.left, rect.left)
         previous.width = right - previous.left
         previous.top = Math.min(previous.top, rect.top)
-        previous.height = Math.max(previous.top + previous.height, rect.top + rect.height) - previous.top
+        previous.height = bottom - previous.top
       } else {
-        // 上下各外扩 1px，让相邻文本行轻微重叠；PDF 的行框常有约 1px
-        // 浮点间隙，不补偿就会出现贯穿整行的白色横缝。重叠区域的颜色加深
-        // 由 SVG 并集路径（同一条 path 只着色一次）兜住。
         merged.push({ ...rect, left: rect.left - 0.75, width: rect.width + 1.5, top: rect.top - 1, height: rect.height + 2 })
       }
     }
     return merged
+  })
+}
+
+interface TextLineMetrics {
+  center: number
+  height: number
+}
+
+const textLineMetricsCache = new WeakMap<HTMLElement, { width: number; height: number; spans: number; lines: TextLineMetrics[] }>()
+
+function textLineMetrics(textLayer: HTMLElement): TextLineMetrics[] {
+  const origin = textLayer.getBoundingClientRect()
+  const spans = [...textLayer.querySelectorAll('span')]
+  const cached = textLineMetricsCache.get(textLayer)
+  if (cached && cached.width === origin.width && cached.height === origin.height && cached.spans === spans.length) return cached.lines
+  const lines: { top: number; bottom: number }[] = []
+  const range = document.createRange()
+  for (const span of spans) {
+    if (span.firstChild?.nodeType !== Node.TEXT_NODE) continue
+    range.selectNodeContents(span)
+    const rect = range.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) continue
+    const top = rect.top - origin.top
+    const bottom = top + rect.height
+    const center = (top + bottom) / 2
+    const line = lines.find((item) => Math.abs((item.top + item.bottom) / 2 - center) <= Math.max(1, Math.min(item.bottom - item.top, rect.height) * 0.35))
+    if (line) {
+      line.top = Math.min(line.top, top)
+      line.bottom = Math.max(line.bottom, bottom)
+    } else {
+      lines.push({ top, bottom })
+    }
+  }
+  lines.sort((a, b) => a.top - b.top)
+  const result = lines.map((line) => ({ center: (line.top + line.bottom) / 2, height: line.bottom - line.top }))
+  textLineMetricsCache.set(textLayer, { width: origin.width, height: origin.height, spans: spans.length, lines: result })
+  return result
+}
+
+/** 高亮覆盖完整文本行高；段落间距不纳入，避免把行距误当成段前/段后空白。 */
+function rectsForTextLines(textLayer: HTMLElement, start: number, end: number): Rect[] {
+  const lines = textLineMetrics(textLayer)
+  return rectsForRange(textLayer, start, end).map((rect) => {
+    const center = rect.top + rect.height / 2
+    const index = lines.findIndex((line) => Math.abs(line.center - center) <= Math.max(1, Math.min(line.height, rect.height) * 0.35))
+    if (index < 0) return rect
+    const line = lines[index]
+    const pitches = [index > 0 ? line.center - lines[index - 1].center : Infinity, index + 1 < lines.length ? lines[index + 1].center - line.center : Infinity]
+    const pitch = Math.min(...pitches)
+    if (!Number.isFinite(pitch) || pitch <= 0) return rect
+    const height = Math.max(rect.height, Math.min(pitch, line.height * 1.75))
+    return { ...rect, top: center - height / 2, height }
   })
 }
 
@@ -245,17 +297,13 @@ interface PageViewProps {
   /** 当前页内的搜索命中区间（仅搜索当前所在页） */
   searchRange: { start: number; length: number } | null
   selectionRects: Rect[] | null
-  palette: PaletteState | null
   active: ActiveState | null
-  canLink: boolean
   onText: (page: number, text: string) => void
   onRegister: (page: number, holder: HTMLElement | null, layer: HTMLElement | null) => void
   /** 本页 CSS 视口：把划选的屏幕坐标换算成 PDF 坐标（卸载时传 null） */
   onViewport: (page: number, viewport: PageViewport | null) => void
   onSelectMouseUp: (page: number) => void
   onHighlightClick: (page: number, id: string, clientX: number, clientY: number) => void
-  onPickColor: (color: string) => void
-  onLink: () => void
   onExportAnnotation: (a: PdfAnnotation) => void
   onUpdateAnnotation: (id: string, comment: string) => void
   onDeleteAnnotation: (id: string) => void
@@ -263,7 +311,7 @@ interface PageViewProps {
   onCloseActive: () => void
 }
 
-/** 单页视图：canvas + textLayer + 本页高亮/搜索/选区覆盖层；弹层（色板/评论）也挂在本页坐标系里 */
+/** 单页视图：canvas + textLayer + 本页高亮/搜索/选区覆盖层；高亮评论弹层挂在本页坐标系里 */
 const PdfPageView = memo(function PdfPageView({
   doc,
   page,
@@ -275,16 +323,12 @@ const PdfPageView = memo(function PdfPageView({
   focusedId,
   searchRange,
   selectionRects,
-  palette,
   active,
-  canLink,
   onText,
   onRegister,
   onViewport,
   onSelectMouseUp,
   onHighlightClick,
-  onPickColor,
-  onLink,
   onExportAnnotation,
   onUpdateAnnotation,
   onDeleteAnnotation,
@@ -294,6 +338,7 @@ const PdfPageView = memo(function PdfPageView({
   const holderRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const layerRef = useRef<HTMLDivElement>(null)
+  const viewportRef = useRef<PageViewport | null>(null)
   const [size, setSize] = useState<PageDims | null>(null)
   const [text, setText] = useState('')
   const [highlights, setHighlights] = useState<{ id: string; color: string; rects: Rect[]; missing?: boolean }[]>([])
@@ -339,6 +384,7 @@ const PdfPageView = memo(function PdfPageView({
       canvas.style.height = `${Math.floor(cssViewport.height)}px`
       holder.style.width = canvas.style.width
       holder.style.height = canvas.style.height
+      viewportRef.current = cssViewport
       setSize({ w: cssViewport.width, h: cssViewport.height })
       // pdf.js 6 读的是 --total-scale-factor，值必须是 CSS 缩放比（--font-height 是无缩放值）
       layer.style.setProperty('--total-scale-factor', String(cssViewport.scale))
@@ -363,7 +409,7 @@ const PdfPageView = memo(function PdfPageView({
       onText(page, pageText)
 
       layer.replaceChildren()
-      const textLayer = new pdfjsLib.TextLayer({
+      const textLayer = new TextLayer({
         textContentSource: pdfPage.streamTextContent(),
         container: layer,
         viewport: cssViewport,
@@ -382,11 +428,12 @@ const PdfPageView = memo(function PdfPageView({
     }
   }, [doc, page, shouldRender, scaleMode, fitWidth, onText, onViewport])
 
-  // ---- 本页高亮：锚定 → 覆盖矩形（rAF 里 setState，避免 effect 内同步 setState 级联） ----
+  // ---- 本页高亮：文本锚定优先，失配或文字层无矩形时用 PDF 坐标；复用同一个 SVG path 覆盖层 ----
   useEffect(() => {
     const raf = requestAnimationFrame(() => {
       const layer = layerRef.current
-      if (!layer || !text) {
+      const viewport = viewportRef.current
+      if (!layer || !viewport) {
         setHighlights([])
         return
       }
@@ -394,11 +441,11 @@ const PdfPageView = memo(function PdfPageView({
       const out: { id: string; color: string; rects: Rect[]; missing?: boolean }[] = []
       for (const a of mine) {
         const match = locateAnchor(text, a.anchor)
-        if (match.status === 'missing') {
-          out.push({ id: a.id, color: a.color, rects: [], missing: true })
-          continue
-        }
-        out.push({ id: a.id, color: a.color, rects: rectsForRange(layer, match.index, match.index + match.length) })
+        const textRects = match.status === 'missing' ? [] : rectsForTextLines(layer, match.index, match.index + match.length)
+        const rects = textRects.length
+          ? textRects
+          : a.position?.pageIndex === page - 1 ? pdfRectsToViewport(a.position.rects, viewport) : []
+        out.push({ id: a.id, color: a.color, rects, missing: rects.length === 0 })
       }
       setHighlights(out)
     })
@@ -493,29 +540,6 @@ const PdfPageView = memo(function PdfPageView({
         </svg>
       )}
 
-      {/* 划词色板 */}
-      {palette && (
-        <div
-          className="absolute z-20 flex -translate-x-1/2 -translate-y-full items-center gap-1 rounded-md border bg-popover p-1 shadow-md"
-          style={{ left: Math.max(40, palette.x), top: Math.max(30, palette.y - 6) }}
-        >
-          {HIGHLIGHT_COLORS.map((c) => (
-            <button
-              key={c}
-              className="h-5 w-5 rounded-full border border-black/20"
-              style={{ background: c }}
-              title="高亮"
-              onClick={() => onPickColor(c)}
-            />
-          ))}
-          {canLink && (
-            <Button size="sm" variant="secondary" className="ml-1 h-6 gap-1 px-2 text-xs" onClick={onLink} title="高亮并链接到右侧笔记">
-              <Link2 className="h-3 w-3" /> 链接到笔记
-            </Button>
-          )}
-        </div>
-      )}
-
       {/* 高亮评论框 */}
       {active && (
         <div
@@ -607,7 +631,7 @@ export function PdfViewer({
   onUpdateAnnotation,
   onDeleteAnnotation,
   onExportAnnotation,
-  onLinkSelection,
+  onSelectQuote,
   focusAnnotationId,
   onOpenInZotero,
 }: Props) {
@@ -622,7 +646,8 @@ export function PdfViewer({
   const [query, setQuery] = useState('')
   const [matchIdx, setMatchIdx] = useState(0)
   const [textsVersion, setTextsVersion] = useState(0)
-  const [palette, setPalette] = useState<PaletteState | null>(null)
+  const [highlightMode, setHighlightMode] = useState(false)
+  const [highlightColor, setHighlightColor] = useState(savedHighlightColor)
   const [active, setActive] = useState<ActiveState | null>(null)
   const [selection, setSelection] = useState<{ page: number; rects: Rect[] } | null>(null)
   const [focusedId, setFocusedId] = useState<string | null>(null)
@@ -666,7 +691,7 @@ export function PdfViewer({
     const layers = layersRef.current
     // pdf.js 会把 data 的 buffer 转移给 worker（调用后原 Uint8Array 失效）：
     // 来源字节可能来自 pdfSource.ts 的会话缓存，这里必须传副本，否则第二次打开同一份 PDF 就是空的
-    const task = pdfjsLib.getDocument({ data: new Uint8Array(data) })
+    const task = getDocument({ data: new Uint8Array(data) })
     task.promise
       .then((d) => {
         // 已取消时文档由下面的 cleanup（task.destroy）负责销毁：pdf.js 6 的 PDFDocumentProxy 没有 destroy
@@ -749,7 +774,6 @@ export function PdfViewer({
   const setViewMode = (mode: ViewMode) => {
     setViewModeState(mode)
     writeSetting(VIEW_MODE_KEY, mode)
-    setPalette(null)
     setSelection(null)
     setActive(null)
     if (mode === 'scroll') {
@@ -780,7 +804,6 @@ export function PdfViewer({
 
   const clearTransient = () => {
     setMatchIdx(0)
-    setPalette(null)
     setSelection(null)
     setActive(null)
   }
@@ -976,7 +999,42 @@ export function PdfViewer({
     [query, matches, matchIdx],
   )
 
-  // ---- 划词：mouseup 弹色板 ----
+  // ---- 划词：拖动时画 SVG 预览；松手立即记引用，开启高亮时同时创建标注 ----
+  useEffect(() => {
+    let raf = 0
+    const updatePreview = () => {
+      raf = 0
+      const sel = window.getSelection()
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        setSelection(null)
+        return
+      }
+      const domRange = sel.getRangeAt(0)
+      const entry = [...layersRef.current].find(([, layer]) => layer.contains(domRange.commonAncestorContainer))
+      if (!entry) {
+        setSelection(null)
+        return
+      }
+      const [page, layer] = entry
+      const text = pageTextsRef.current.get(page) ?? ''
+      const range = selectionRange(layer, text)
+      if (!range) {
+        setSelection(null)
+        return
+      }
+      setActive(null)
+      setSelection({ page, rects: rectsForTextLines(layer, range.start, range.end) })
+    }
+    const onSelectionChange = () => {
+      if (!raf) raf = requestAnimationFrame(updatePreview)
+    }
+    document.addEventListener('selectionchange', onSelectionChange)
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange)
+      if (raf) cancelAnimationFrame(raf)
+    }
+  }, [])
+
   const handleSelectMouseUp = useCallback((page: number) => {
     setTimeout(() => {
       const layer = layersRef.current.get(page)
@@ -984,32 +1042,37 @@ export function PdfViewer({
       const text = pageTextsRef.current.get(page) ?? ''
       const range = selectionRange(layer, text)
       if (!range) {
-        setPalette(null)
         setSelection(null)
         return
       }
       const anchor = buildAnchor(text, range.start, range.end)
-      const previewRects = rectsForRange(layer, range.start, range.end)
-      const geometry = pdfPositionFor(page, previewRects, range.start)
+      if (!anchor.exact.trim()) {
+        setSelection(null)
+        return
+      }
+      const previewRects = rectsForTextLines(layer, range.start, range.end)
       const sel = window.getSelection()
-      const rect = sel && sel.rangeCount > 0 ? sel.getRangeAt(0).getBoundingClientRect() : null
-      const origin = layer.getBoundingClientRect()
       setActive(null)
-      setSelection({ page, rects: previewRects })
-      setPalette({
-        page,
-        x: rect ? rect.left - origin.left + rect.width / 2 : 0,
-        y: rect ? rect.top - origin.top : 0,
-        anchor,
-        position: geometry?.position,
-        pageLabel: pageLabelsRef.current[page - 1] || String(page),
-        sortIndex: geometry?.sortIndex,
-      })
-      // PDF.js 把一行拆成大量带 transform 的 span；浏览器原生选区会在
-      // span/空格边界显示深浅条纹。锚点取完后清掉原生选区，改画连续预览。
-      sel?.removeAllRanges()
+      onSelectQuote?.({ page, anchor })
+      if (highlightMode) {
+        const geometryRects = rectsForRange(layer, range.start, range.end)
+        const geometry = pdfPositionFor(page, geometryRects, range.start)
+        onAddAnnotation({
+          page,
+          anchor,
+          color: highlightColor,
+          position: geometry?.position,
+          pageLabel: pageLabelsRef.current[page - 1] || String(page),
+          sortIndex: geometry?.sortIndex,
+        })
+        sel?.removeAllRanges()
+        setSelection(null)
+      } else {
+        // 普通划选保留原生 Selection，Ctrl+C 与引用区的复制按钮都可用。
+        setSelection({ page, rects: previewRects })
+      }
     }, 0)
-  }, [pdfPositionFor])
+  }, [highlightColor, highlightMode, onAddAnnotation, onSelectQuote, pdfPositionFor])
 
   const handleHighlightClick = useCallback(
     (page: number, id: string, clientX: number, clientY: number) => {
@@ -1018,42 +1081,11 @@ export function PdfViewer({
       const origin = layer.getBoundingClientRect()
       const a = annotations.find((x) => x.id === id)
       if (!a) return
-      setPalette(null)
       setSelection(null)
       setActive({ page, x: clientX - origin.left, y: clientY - origin.top, annotation: a })
     },
     [annotations],
   )
-
-  const pickColor = (color: string) => {
-    if (!palette) return
-    onAddAnnotation({
-      page: palette.page,
-      anchor: palette.anchor,
-      color,
-      position: palette.position,
-      pageLabel: palette.pageLabel,
-      sortIndex: palette.sortIndex,
-    })
-    window.getSelection()?.removeAllRanges()
-    setPalette(null)
-    setSelection(null)
-  }
-
-  const linkSelection = () => {
-    if (!palette || !onLinkSelection) return
-    onLinkSelection({
-      page: palette.page,
-      anchor: palette.anchor,
-      color: HIGHLIGHT_COLORS[0],
-      position: palette.position,
-      pageLabel: palette.pageLabel,
-      sortIndex: palette.sortIndex,
-    })
-    window.getSelection()?.removeAllRanges()
-    setPalette(null)
-    setSelection(null)
-  }
 
   useEffect(() => {
     if (!focusedId) return
@@ -1177,14 +1209,11 @@ export function PdfViewer({
     fitWidth,
     annotations,
     focusedId,
-    canLink: Boolean(onLinkSelection),
     onText: handleText,
     onRegister: registerPage,
     onViewport: registerViewport,
     onSelectMouseUp: handleSelectMouseUp,
     onHighlightClick: handleHighlightClick,
-    onPickColor: pickColor,
-    onLink: linkSelection,
     onExportAnnotation,
     onUpdateAnnotation,
     onDeleteAnnotation,
@@ -1301,8 +1330,37 @@ export function PdfViewer({
           className="h-7 w-40 text-xs"
         />
         {matches.length > 0 && <span className="text-xs text-muted-foreground">{Math.min(matchIdx + 1, matches.length)}/{matches.length}</span>}
-        <span className="ml-auto flex items-center gap-1 text-xs text-muted-foreground">
-          <Highlighter className="h-3.5 w-3.5" /> 选中文字即可高亮
+        <span className="ml-auto flex items-center gap-1">
+          <Button
+            variant={highlightMode ? 'secondary' : 'ghost'}
+            size="sm"
+            className="h-7 gap-1 px-2 text-xs"
+            aria-label="划词高亮"
+            aria-pressed={highlightMode}
+            title={highlightMode ? '关闭划词高亮（仍会记录引用）' : '开启划词高亮（选中即高亮）'}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => setHighlightMode((current) => !current)}
+          >
+            <Highlighter className="h-3.5 w-3.5" /><span>{highlightMode ? '高亮已开启' : '高亮已关闭'}</span>
+          </Button>
+          <span className="flex items-center gap-0.5" aria-label="高亮颜色">
+            {HIGHLIGHT_COLORS.map((color, index) => (
+              <button
+                key={color}
+                type="button"
+                className={`h-5 w-5 rounded-sm border-2 ${highlightColor === color ? 'border-foreground ring-1 ring-foreground/20' : 'border-black/15'}`}
+                style={{ background: color }}
+                aria-label={`${HIGHLIGHT_COLOR_NAMES[index]}高亮`}
+                aria-pressed={highlightColor === color}
+                title={`${HIGHLIGHT_COLOR_NAMES[index]}高亮`}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  setHighlightColor(color)
+                  writeSetting(HIGHLIGHT_COLOR_KEY, color)
+                }}
+              />
+            ))}
+          </span>
         </span>
       </div>
 
@@ -1317,7 +1375,6 @@ export function PdfViewer({
               dims={dimsRef.current.get(page)}
               searchRange={page === pageNum ? searchRange : null}
               selectionRects={selection?.page === page ? selection.rects : null}
-              palette={palette?.page === page ? palette : null}
               active={active?.page === page ? active : null}
               {...pageViewProps}
             />

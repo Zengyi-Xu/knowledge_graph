@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import fsSync from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
@@ -16,6 +16,7 @@ const vaultFs = require('../electron/vaultFs.cjs')
 const attachmentFs = require('../electron/attachmentFs.cjs')
 const zoteroFs = require('../electron/zoteroFs.cjs')
 const zoteroLocalApi = require('../electron/zoteroLocalApi.cjs')
+const { downloadPdf } = require('../electron/pdfDownload.cjs')
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 // 版本号只从 package.json 读一次，打印在启动横幅里（避免 .cmd 里再硬编码一份，写死了就会过期）
 const { version } = (() => {
@@ -24,6 +25,23 @@ const { version } = (() => {
 const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.json': 'application/json', '.mjs': 'text/javascript', '.webmanifest': 'application/manifest+json; charset=utf-8' }
 const canonical = (p) => process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p)
 const MAX_INLINE_PDF_BYTES = 150 * 1024 * 1024
+
+export function localRuntimeFingerprint(rootDir) {
+  const files = [
+    ...fsSync.readdirSync(path.join(rootDir, 'electron')).filter((name) => name.endsWith('.cjs')).map((name) => `electron/${name}`),
+    ...['local-web.mjs', 'local-bridge.js', 'vault-write-guard.mjs', 'pdf-match.mjs'].map((name) => `scripts/${name}`),
+  ].sort()
+  const hash = createHash('sha256')
+  for (const name of files) {
+    hash.update(name)
+    hash.update('\0')
+    hash.update(fsSync.readFileSync(path.join(rootDir, name)))
+    hash.update('\0')
+  }
+  return hash.digest('hex')
+}
+
+const backendFingerprint = localRuntimeFingerprint(root)
 
 /**
  * 默认用系统关联程序打开文件。Windows 走 explorer.exe、macOS 走 open、Linux 走 xdg-open：
@@ -239,6 +257,10 @@ export async function createLocalServer({ port = 4173, vault = '', zoteroDb = ''
         return { path: target, error: null }
       }
       case 'file:read-pdf': return readPdfPayload(assertLocalPdf(p.path))
+      case 'pdf:download': {
+        const result = await downloadPdf(typeof p.url === 'string' ? p.url : '')
+        return { ...result, data: Buffer.from(result.data).toString('base64') }
+      }
       case 'pdf:match-titles': {
         // 只读兜底：标题 → 授权目录里的 PDF。命中只是「提名」，不写任何文件。
         const titles = (Array.isArray(p.titles) ? p.titles : [])
@@ -267,14 +289,14 @@ export async function createLocalServer({ port = 4173, vault = '', zoteroDb = ''
         // 只接收书目 key（去重合并后的文献可带多个 key）；数据库路径固定用服务端启动时授权的那个
         if (!zoteroDbPath) throw new Error('本地网页端未配置 Zotero 数据库（启动参数 --zotero-db）')
         const extraKeys = Array.isArray(p.zoteroKeys) ? p.zoteroKeys.filter((k) => typeof k === 'string') : []
-        const pdfPath = zoteroFs.resolveZoteroPdf(zoteroDbPath, p.zoteroKey, extraKeys)
+        const pdfPath = await zoteroFs.resolveZoteroPdf(zoteroDbPath, p.zoteroKey, extraKeys)
         openFile(pdfPath)
         return { path: pdfPath }
       }
       case 'zotero:read-pdf': {
         if (!zoteroDbPath) throw new Error('本地网页端未配置 Zotero 数据库（启动参数 --zotero-db）')
         const extraKeys = Array.isArray(p.zoteroKeys) ? p.zoteroKeys.filter((k) => typeof k === 'string') : []
-        return readPdfPayload(zoteroFs.resolveZoteroPdf(zoteroDbPath, p.zoteroKey, extraKeys))
+        return readPdfPayload(await zoteroFs.resolveZoteroPdf(zoteroDbPath, p.zoteroKey, extraKeys))
       }
       case 'zotero:read-markup': {
         // 只读标注/子笔记：数据库固定用启动时授权的那个，前端只给书目 key
@@ -284,7 +306,7 @@ export async function createLocalServer({ port = 4173, vault = '', zoteroDb = ''
         return zoteroFs.readZoteroMarkup(zoteroDbPath, p.zoteroKey, extraKeys)
       }
       case 'zotero:local-api': {
-        // Zotero 10+ 本地写入：只增；密钥由服务端内存缓存，前端拿不到
+        // Zotero 10+ 本地 API：新增高亮、读取/创建/带版本更新条目笔记；密钥只留在服务端
         const action = p && p.action
         if (action === 'status') return zoteroLocalApi.status()
         if (action === 'authorize') return zoteroLocalApi.authorize()
@@ -293,6 +315,17 @@ export async function createLocalServer({ port = 4173, vault = '', zoteroDb = ''
           return zoteroLocalApi.write({
             attachmentKey: typeof p.attachmentKey === 'string' ? p.attachmentKey : '',
             annotations,
+          })
+        }
+        if (action === 'read-notes') {
+          return zoteroLocalApi.readNotes({ parentKey: typeof p.parentKey === 'string' ? p.parentKey : '' })
+        }
+        if (action === 'write-note') {
+          return zoteroLocalApi.writeNote({
+            parentKey: typeof p.parentKey === 'string' ? p.parentKey : '',
+            noteKey: typeof p.noteKey === 'string' ? p.noteKey : '',
+            version: Number(p.version) || 0,
+            html: typeof p.html === 'string' ? p.html : '',
           })
         }
         throw new Error('不支持的 Zotero 写入请求')
@@ -311,7 +344,7 @@ export async function createLocalServer({ port = 4173, vault = '', zoteroDb = ''
     try {
       if (req.headers.host !== new URL(origin).host) return send(403, { error: '无效的本地主机' })
       const url = new URL(req.url, origin)
-      if (url.pathname === '/api/health') return send(200, { service: 'knowledge-graph-local', version: 1 })
+      if (url.pathname === '/api/health') return send(200, { service: 'knowledge-graph-local', version: 1, backendFingerprint })
       if (url.pathname === '/api/local') {
         const supplied = Buffer.from(String(req.headers['x-kg-token'] ?? ''))
         const expected = Buffer.from(token)

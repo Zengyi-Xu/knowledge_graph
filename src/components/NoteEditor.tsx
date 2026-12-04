@@ -27,20 +27,18 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Badge } from '@/components/ui/badge'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { Trash2, Download, Check, Upload, Palette, MoreVertical, RefreshCw, Pencil, ClipboardCopy, Sparkles, ExternalLink, FileText, ArrowLeft, Link2, CircleHelp, ImagePlus } from 'lucide-react'
+import { Trash2, Download, Check, Upload, Palette, MoreVertical, RefreshCw, Pencil, ClipboardCopy, ExternalLink, FileText, ArrowLeft, Link2, ImagePlus, Maximize2, Minimize2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { readSetting, writeSetting } from '@/lib/env'
 import { attachmentsSupported, openPdfExternal } from '@/lib/attachments'
 import { noteImagesSupported, saveNoteImage } from '@/lib/noteImages'
 import { useInlinePdfPanelOpen } from '@/lib/inlinePdfPanel'
-import { appendToContent } from '@/lib/research/insert'
 
 const THEME_KEY = 'preview-theme-v1'
 const CUSTOM_THEME_KEY = 'custom-preview-theme-v1'
 const EDITOR_MODE_KEY = 'editor-mode-v1'
 const WysiwygEditor = lazy(() => import('./WysiwygEditor'))
 const LiteratureAttachments = lazy(() => import('./LiteratureAttachments').then((module) => ({ default: module.LiteratureAttachments })))
-const ResearchPanel = lazy(() => import('./ResearchPanel').then((module) => ({ default: module.ResearchPanel })))
 
 async function copyCitation(note: Note, format: 'gb' | 'apa' | 'bibtex') {
   const { copyCitationFor } = await import('@/lib/copyCitation')
@@ -66,8 +64,6 @@ interface Props {
   onDelete: () => void
   onOpenNote: (id: string) => void
   onCreateNote: (title: string) => void
-  /** 汇总笔记专属：「AI 更新」入口（未提供则不显示提示条） */
-  onAiUpdate?: () => void
   /** 文献笔记专属：PDF 全屏阅读入口（与文献表 PDF 徽标同一个函数）；未提供则不显示该按钮 */
   onReadPdf?: (id: string) => void
   /** 「返回上一篇笔记」（未提供则不显示该按钮）；canBack 为 false 时按钮置灰 */
@@ -89,7 +85,6 @@ export function NoteEditor({
   onDelete,
   onOpenNote,
   onCreateNote,
-  onAiUpdate,
   onReadPdf,
   onBack,
   canBack = false,
@@ -115,6 +110,8 @@ export function NoteEditor({
   /** 编辑器根节点：大纲跳转在所见即所得模式下要从这里找 `.vditor-reset` 里的标题 */
   const rootRef = useRef<HTMLDivElement>(null)
   const [relationsOpen, setRelationsOpen] = useState(false)
+  /** 应用内全屏：只保留当前笔记，复用同一编辑器实例，不丢编辑状态或撤销栈 */
+  const [fullscreen, setFullscreen] = useState(false)
   const [headingJump, setHeadingJump] = useState<HeadingJump | null>(null)
   const [newTopicOpen, setNewTopicOpen] = useState(false)
   const [newTopic, setNewTopic] = useState('')
@@ -125,10 +122,43 @@ export function NoteEditor({
   const [insertingImage, setInsertingImage] = useState(false)
   const imageInputRef = useRef<HTMLInputElement>(null)
   const [saved, setSaved] = useState(false)
-  /** 研究追问右侧面板（可收起；窄屏为覆盖式抽屉，见下方布局） */
-  const [researchOpen, setResearchOpen] = useState(false)
   /** 内嵌 PDF 面板展开了：详情信息与正文各占半列，别让正文被挤成一行（见 src/lib/inlinePdfPanel.ts） */
   const pdfPanelOpen = useInlinePdfPanelOpen()
+
+  // 全屏时禁止背后的页面滚动；Esc 退出，但不抢输入法或 Radix 弹层已经处理的 Esc。
+  useEffect(() => {
+    if (!fullscreen) return
+    const previousOverflow = document.body.style.overflow
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return
+      event.preventDefault()
+      setFullscreen(false)
+    }
+    document.body.style.overflow = 'hidden'
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.body.style.overflow = previousOverflow
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [fullscreen])
+
+  /** flow 下「笔记+PDF」这一行的高度 = 外层滚动容器高 − 吸顶标题高。
+      标题行 sticky、元信息随页滚走：整页滚到「笔记+PDF」顶到标题下沿时自然停住（滚不动为止），
+      之后滚轮在各面板内部生效；只作用于文献笔记的就地分栏（并排 portal 不受影响） */
+  const titleStickyRef = useRef<HTMLDivElement>(null)
+  const [panelRowHeight, setPanelRowHeight] = useState<number | null>(null)
+  useEffect(() => {
+    if (!flow) return
+    const scroller = rootRef.current?.parentElement
+    const title = titleStickyRef.current
+    if (!scroller || !title) return
+    const update = () => setPanelRowHeight(Math.max(240, scroller.clientHeight - title.offsetHeight))
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(scroller)
+    observer.observe(title)
+    return () => observer.disconnect()
+  }, [flow])
 
   /** 主题（`主题:` 标签）：一篇笔记一个；选项来自全库非文献笔记 */
   const currentTopic = topicOf(note)
@@ -574,23 +604,15 @@ export function NoteEditor({
     </Tabs>
   )
 
-  return (
-    <div ref={rootRef} className="flex h-full min-h-0 flex-col">
-      {/* 头部：标题与元信息。flow 下整颗头部固定不滚动（shrink-0），只有正文区滚。
-          面板展开时和「文献信息」各占 1/4 列（正文 1/2）。
-          必须写成固定高度的 1/4（不是 basis-0 + grow）：那两个量块会被浏览器按
-          「内容自动最小高度」卡住，正文实测只剩 45%（见 AGENTS.md 第 11 条） */}
-      <div
-        className={`space-y-3 border-b p-3 md:p-4 ${
-          !flow && pdfPanelOpen ? 'h-1/4 min-h-0 shrink-0 overflow-y-auto overflow-x-hidden' : ''
-        } ${flow ? 'shrink-0' : ''}`}
-      >
-        {readOnly && (
-          <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700" role="status">
-            写入门禁：这篇笔记由更新版本的客户端写入（或要求本客户端没有的能力），只读打开 —— 改动不会落盘，也不会被删除。
-          </div>
-        )}
-        <div className="flex flex-col gap-2 md:flex-row md:items-start">
+  // 头部三段（只读提示 / 标题行 / 元信息行）：flow 与固定布局的包裹方式不同（见下方 return），内容一致
+  const readOnlyBanner = readOnly ? (
+    <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700" role="status">
+      写入门禁：这篇笔记由更新版本的客户端写入（或要求本客户端没有的能力），只读打开 —— 改动不会落盘，也不会被删除。
+    </div>
+  ) : null
+
+  const titleRow = (
+    <div className="flex flex-col gap-2 md:flex-row md:items-start">
           {onBack && (
             <Button
               variant="outline"
@@ -614,6 +636,17 @@ export function NoteEditor({
           {/* 手机：次要操作收进菜单，功能不减，并让标题独占一行；
               桌面：保留原有并排图标按钮 */}
           <div className="flex shrink-0 items-center justify-end gap-2 md:hidden">
+            <Button
+              variant="outline"
+              size="icon"
+              className="h-11 w-11"
+              onClick={() => setFullscreen((value) => !value)}
+              title={fullscreen ? '退出全屏（Esc）' : '全屏查看和编辑'}
+              aria-label={fullscreen ? '退出全屏' : '全屏查看和编辑'}
+              aria-pressed={fullscreen}
+            >
+              {fullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+            </Button>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button
@@ -627,10 +660,6 @@ export function NoteEditor({
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-56">
-                <DropdownMenuItem className="min-h-11" onSelect={() => setResearchOpen((v) => !v)}>
-                  <CircleHelp className="mr-2 h-4 w-4" />
-                  研究追问
-                </DropdownMenuItem>
                 <DropdownMenuItem className="min-h-11" onSelect={() => setRelationsOpen(true)}>
                   <Link2 className="mr-2 h-4 w-4" />
                   关系与大纲
@@ -656,12 +685,12 @@ export function NoteEditor({
             <Button
               variant="outline"
               size="icon"
-              onClick={() => setResearchOpen((v) => !v)}
-              title="研究追问：完成笔记后生成 3 个针对性问题"
-              aria-label="研究追问"
-              aria-pressed={researchOpen}
+              onClick={() => setFullscreen((value) => !value)}
+              title={fullscreen ? '退出全屏（Esc）' : '全屏查看和编辑'}
+              aria-label={fullscreen ? '退出全屏' : '全屏查看和编辑'}
+              aria-pressed={fullscreen}
             >
-              <CircleHelp className="h-4 w-4" />
+              {fullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
             </Button>
             <Button
               variant="outline"
@@ -679,17 +708,12 @@ export function NoteEditor({
               <Trash2 className="h-4 w-4 text-destructive" />
             </Button>
           </div>
-        </div>
-        {note.type === 'summary' && onAiUpdate && (
-          <div className="flex items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-400">
-            <Sparkles className="h-3.5 w-3.5 shrink-0" />
-            <span className="min-w-0 flex-1">此笔记由 AI 统筹生成，可人工修订。</span>
-            <Button variant="outline" size="sm" className="h-7 shrink-0" onClick={onAiUpdate}>
-              <Sparkles className="mr-1 h-3 w-3" /> AI 更新
-            </Button>
-          </div>
-        )}
-        {/* 主题/类型/标签工具行：flow 下整颗头部（含本行）固定不滚动，只有正文区滚 */}
+    </div>
+  )
+
+  const metaRows = (
+    <>
+        {/* 主题/类型/标签工具行：flow 下随页滚走（标题行吸顶），固定布局下整颗头部不滚 */}
         <div className="flex flex-wrap items-center gap-2">
           {note.type !== 'literature' && (
             <div className="flex items-center gap-1.5">
@@ -885,24 +909,59 @@ export function NoteEditor({
             更新于 {new Date(note.updatedAt).toLocaleString('zh-CN')}
           </span>
         </div>
-      </div>
+    </>
+  )
 
-      {/* 正文区 + 研究追问面板：宽屏右侧面栏，窄屏/手机覆盖式抽屉（不挤压编辑区） */}
-      <div className="relative flex min-h-0 flex-1">
+  return (
+    /* 根节点高度：普通笔记 / 固定布局保持 h-full（flex-1 链才有确定高度，正文区内部滚——wysiwyg-e2e 吸顶回归）；
+       只有 flow 文献笔记用 min-h-full：内容可以超过滚动容器，整页滚、元信息滚走、标题吸顶 */
+    <div
+      ref={rootRef}
+      data-note-editor-root
+      data-fullscreen={fullscreen}
+      className={`${flow && note.type === 'literature' ? 'flex min-h-full flex-col' : 'flex h-full min-h-0 flex-col'} ${fullscreen ? 'fixed inset-0 z-50 overflow-y-auto bg-background' : ''}`}
+    >
+      {/* 头部：标题与元信息。
+          flow：标题行吸顶（只有这一行 sticky——多行叠放过出缝隙，见 note-editor-dom 回归 #7），
+          元信息随页滚走；整页滚到「笔记+PDF」顶到标题下沿即停（那一行的高度 = 滚动容器 − 标题行，
+          见 panelRowHeight），之后滚轮在各面板内部生效。
+          固定布局（手机/桌面非 flow）：整颗头部不滚动；面板展开时它和「文献信息」各占 1/4 列
+          （必须写死高度 1/4，basis-0+grow 会被「内容自动最小高度」卡住、正文只剩 45%，见 AGENTS.md 第 11 条） */}
+      {flow ? (
+        <>
+          <div ref={titleStickyRef} className="sticky top-0 z-20 shrink-0 space-y-3 border-b bg-background p-3 md:p-4">
+            {readOnlyBanner}
+            {titleRow}
+          </div>
+          <div className="shrink-0 space-y-3 px-3 pt-3 md:px-4 md:pt-4">
+            {metaRows}
+          </div>
+        </>
+      ) : (
+        <div className={`space-y-3 border-b p-3 md:p-4 ${pdfPanelOpen ? 'h-1/4 min-h-0 shrink-0 overflow-y-auto overflow-x-hidden' : ''}`}>
+          {readOnlyBanner}
+          {titleRow}
+          {metaRows}
+        </div>
+      )}
+
+      {/* flow 下文献笔记的正文区随页滚动（不再 flex-1 挤压），由就地面板行自己的高度兜底 */}
+      <div className={`relative flex min-h-0 ${flow && note.type === 'literature' ? '' : 'flex-1'}`}>
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           {/* 文献元数据编辑区：仅文献类型显示。面板展开时它和头部各占 1/4 列（流式布局不参与分列） */}
           {note.type === 'literature' && (
             <div className={!flow && pdfPanelOpen ? 'h-1/4 min-h-0 shrink-0 overflow-y-auto overflow-x-hidden' : 'contents'}>
-              <LiteratureFields note={note} allNotes={allNotes} onChange={onChange} />
+              <LiteratureFields note={note} allNotes={allNotes} onChange={onChange} onReadPdf={onReadPdf} />
             </div>
           )}
 
           {/* 编辑区；文献笔记外包一层附件工作区（附件工具条 + PDF 面板）。
-              面板展开时正文拿半列（剩下的 1/4+1/4 归详情信息） */}
+              面板展开时正文拿半列（剩下的 1/4+1/4 归详情信息）。
+              flow 下把就地面板行高度传进去：滚动到位后它正好填满标题以下的视口 */}
           {note.type === 'literature' ? (
             <Suspense fallback={editorArea}>
               <div className={!flow && pdfPanelOpen ? 'flex h-1/2 min-h-0 shrink-0 flex-col' : 'contents'}>
-                <LiteratureAttachments note={note} onChange={onChange} onFullscreenRead={onReadPdf}>
+                <LiteratureAttachments note={note} onChange={onChange} onFullscreenRead={onReadPdf} panelRowHeight={flow ? panelRowHeight : null}>
                   {editorArea}
                 </LiteratureAttachments>
               </div>
@@ -911,26 +970,6 @@ export function NoteEditor({
             editorArea
           )}
         </div>
-
-        {researchOpen && (
-          <div className="absolute inset-y-0 right-0 z-30 w-[min(92vw,360px)] border-l bg-card shadow-2xl lg:static lg:z-auto lg:w-[340px] lg:shadow-none">
-            <Suspense
-              fallback={
-                <div className="flex h-full items-center justify-center text-xs text-muted-foreground" role="status">
-                  正在打开研究追问…
-                </div>
-              }
-            >
-              <ResearchPanel
-                note={note}
-                allNotes={allNotes}
-                readOnly={readOnly}
-                onInsertSection={(section) => onChange({ content: appendToContent(note.content, section) })}
-                onClose={() => setResearchOpen(false)}
-              />
-            </Suspense>
-          </div>
-        )}
       </div>
 
       {!relationsOpen ? null : (
@@ -952,10 +991,12 @@ function LiteratureFields({
   note,
   allNotes,
   onChange,
+  onReadPdf,
 }: {
   note: Note
   allNotes: Note[]
   onChange: (patch: Partial<Note>) => void
+  onReadPdf?: (id: string) => void
 }) {
   const lit = note.literature ?? emptyLiterature()
   const [editingKey, setEditingKey] = useState(false)
@@ -981,6 +1022,10 @@ function LiteratureFields({
   const pdfIds = lit.attachments ?? []
   const openLocalPdf = async () => {
     if (!pdfIds.length) return
+    if (!window.knowledgeGraphDesktop?.openAttachmentExternal && onReadPdf) {
+      onReadPdf(note.id)
+      return
+    }
     try {
       const error = await openPdfExternal(pdfIds[0])
       if (error) toast.error(`打开 PDF 失败：${error}`)
@@ -1004,7 +1049,7 @@ function LiteratureFields({
             variant="outline"
             size="sm"
             className="h-7 text-xs"
-            title="用系统默认程序（如 PDF 阅读器）打开本地 PDF"
+            title="打开本地 PDF（优先使用系统阅读器，不支持时在软件内全屏阅读）"
             onClick={() => void openLocalPdf()}
           >
             <FileText className="mr-1 h-3 w-3" /> 本地 PDF{pdfIds.length > 1 ? ` (${pdfIds.length})` : ''}

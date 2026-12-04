@@ -1,8 +1,8 @@
 /**
- * 文献表工具栏 + 筛选行（纯展示）：搜索、计数、引用样式、导入/同步入口、分类/期刊/年份/PDF/标签筛选。
+ * 文献表工具栏 + 筛选行（纯展示）：多选批量下载、搜索、计数、引用样式、导入/同步与各筛选入口。
  * 状态与派生都在 `useLiteratureQuery`，这里只发出意图。
  */
-import { BookOpen, ClipboardCopy, Import, Search, SlidersHorizontal } from 'lucide-react'
+import { BookOpen, ClipboardCopy, Download, Import, LoaderCircle, Search, SlidersHorizontal, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -22,6 +22,10 @@ export interface LiteratureToolbarProps {
   onOpenDoi: () => void
   onOpenBib: () => void
   onOpenZotero: () => void
+  selectedCount: number
+  downloading: boolean
+  onDownloadSelected: () => void
+  onClearSelection: () => void
 }
 
 export function LiteratureToolbar({
@@ -34,6 +38,10 @@ export function LiteratureToolbar({
   onOpenDoi,
   onOpenBib,
   onOpenZotero,
+  selectedCount,
+  downloading,
+  onDownloadSelected,
+  onClearSelection,
 }: LiteratureToolbarProps) {
   const { state, collectionTree, selectedCollectionCount, venueOptions } = ctl
 
@@ -54,6 +62,21 @@ export function LiteratureToolbar({
           {ctl.rows.length} / {ctl.literature.length} 篇文献
         </span>
         <div className="ml-auto flex flex-wrap items-center gap-2">
+          <Button
+            variant={selectedCount ? 'default' : 'outline'}
+            size="sm"
+            disabled={!selectedCount || downloading}
+            title={selectedCount ? '为勾选的文献下载可访问 PDF；已有本机 PDF 自动跳过，不覆盖文件' : '先在文献左侧勾选一篇或多篇文献'}
+            onClick={onDownloadSelected}
+          >
+            {downloading ? <LoaderCircle className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Download className="mr-1 h-3.5 w-3.5" />}
+            {downloading ? '正在下载…' : `下载文献${selectedCount ? `（${selectedCount}）` : ''}`}
+          </Button>
+          {selectedCount > 0 && (
+            <Button variant="ghost" size="sm" disabled={downloading} title="清空全部勾选（不影响文献与附件）" onClick={onClearSelection}>
+              <X className="mr-1 h-3.5 w-3.5" /> 清除选择
+            </Button>
+          )}
           <Select value={styleId} onValueChange={(v) => onStyleChange(v as CitationStyleId)}>
             <SelectTrigger className="h-8 w-[130px] text-xs" aria-label="引用样式">
               <SelectValue />

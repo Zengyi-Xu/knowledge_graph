@@ -1,8 +1,9 @@
-# Zotero 标注与子笔记：导入（只读）与回写（只增）
+# Zotero 标注与子笔记：标注镜像、只增回写与条目笔记双向同步
 
 > 状态：2026-10-23 首版（单篇手动同步）；同日加 P1 回写。
 > 导入**只读 Zotero**：不写 Zotero 数据库、不复制 PDF、不改文献 front matter、不自动改 Markdown 正文。
-> 回写只做一件事：把本软件里画的高亮**新建**成 Zotero 附件下的 annotation 条目（只增，不删、不改 Zotero 已有对象）。
+> 高亮回写只做一件事：把本软件里画的高亮**新建**成 Zotero 附件下的 annotation 条目（只增，不删、不改 Zotero 已有标注）。
+> 2026-11-18 新增独立入口「双向同步笔记」：当前正文与一条 Zotero 条目笔记通过本地 API 双向同步，支持冲突选择与 PDF 深链。
 
 ## 1. 能做什么
 
@@ -15,7 +16,7 @@
   之后在 Zotero 里打开同一份 PDF 就能看到（第 7 节）；回写过的条目标「已回写 Zotero」，不会重复提交。
 
 明确不做：自动追加正文、复制/移动 PDF、图片与墨迹标注绘制、跨 PDF 副本猜身份、
-**删除/修改 Zotero 里已有的标注**、全库后台自动回写、双向编辑同步。
+**删除/修改 Zotero 里已有的标注**、全库后台自动回写、标注双向编辑同步。
 
 ## 2. Zotero 数据库关联（真实 schema）
 
@@ -84,6 +85,10 @@ itemNotes.parentItemID       ──► items(书目) 或 itemAttachments.itemID�
 }
 ```
 
+有本机 PDF 时沿用上述 `annotationStoreId`。没有 PDF 时，`zoteroMarkupStoreId(noteId, null)` 生成文献级 id，
+只写对应的 `.zotero.json`，不下载 PDF，也不创建本地 `.annotations.json`。之后 PDF 变为可用时，
+读取优先使用原位置，原位置不存在才回退到文献级镜像；再次同步写入当前有效位置。
+
 写入走现有附件桥 `writeAttachment`（临时文件 + rename，天然原子）；
 **只有查询与写盘都成功才替换**，任何一步失败都保留上一次的 sidecar。
 
@@ -130,7 +135,7 @@ itemNotes.parentItemID       ──► items(书目) 或 itemAttachments.itemID�
 
 ### 7.1 用户流程
 
-1. 先同步一次（Zotero 退出时读 SQLite），确认这篇文献的 Zotero 附件（写进 sidecar 的 `attachmentKey`）。
+1. 先同步一次（无需退出 Zotero），确认这篇文献的 Zotero 附件（写进 sidecar 的 `attachmentKey`）。
 2. **打开 Zotero**（回写要走 Zotero 10+ 的本地写入 API，Zotero 必须在运行；
    设置 → 高级 → 勾选「允许本机其它应用与 Zotero 通信」）。
 3. 在 PDF 阅读工作台里画高亮；顶部出现「回写 Zotero (N)」，点一下。
@@ -164,7 +169,7 @@ itemNotes.parentItemID       ──► items(书目) 或 itemAttachments.itemID�
 ### 7.3 桥与授权
 
 - 新增一个桥方法 `zoteroLocalApi(request)`（IPC `zotero:local-api`，网页桥同名 action），
-  `request.action` 三种：`status` / `authorize` / `write`。
+  `request.action` 五种：`status` / `authorize` / `write` / `read-notes` / `write-note`。
 - 实现在 `electron/zoteroLocalApi.cjs`（桌面主进程与本机网页服务共用），只连 `http://127.0.0.1:23119/api/`：
   - `GET /api/` 读 `Zotero-Server-ID`（Zotero 10+ 才有，也是「能不能写」的判据）；
   - `POST /api/local/authorize` 拿本地密钥；密钥**只留在宿主进程内存**，页面拿不到；
@@ -182,8 +187,9 @@ itemNotes.parentItemID       ──► items(书目) 或 itemAttachments.itemID�
 
 - 错误都有可读原因：Zotero 没开 / 本地 API 没开（403）/ 版本太低（没有 Server ID）/
   用户拒绝（403 denied）/ 请求太频繁（429，带 Retry-After）/ 库被锁（409）/ 换库（412）。
-- 回写不碰 `zotero.sqlite`：数据库仍只由只读查询使用，两边互不干扰（因此导入要求退出 Zotero，
-  回写要求 Zotero 在运行；两者分先后操作即可）。
+- 回写不碰 `zotero.sqlite`。全库与单篇标注导入在 SQLite 锁库时自动改走本机只读 API，
+  PDF 路径解析也走同一回退，不下载、不复制文件；桌面端与本机网页服务会等待异步回退完成后才读取文件。
+  以上读取均不要求退出 Zotero；Zotero 关闭时仍可直读 SQLite。回写要求 Zotero 在运行。
 
 ### 7.4 测试
 
@@ -192,16 +198,36 @@ itemNotes.parentItemID       ──► items(书目) 或 itemAttachments.itemID�
   部分失败、401 重授权、拒绝/限流/换库、参数校验（28 项）。
 - 真实 Zotero 只在手工验收时连：本机实测需 Zotero 10+ 且本地 API 已启用。
 
+### 7.5 条目笔记双向同步（2026-11-18）
+
+在文献详情附件区或 PDF 工作台点「双向同步笔记」。这条链路与 SQLite 标注镜像分开，完全使用 Zotero 10+ 本地 API，
+因此 **Zotero 要保持运行**；首次写入仍需 Allow / Always Allow 授权。
+
+- 每篇文献正文关联一条**直接挂在书目下的条目笔记**。优先按 `data-knowledge-graph-note` 找回；
+  首次没有标记时接最近修改的一条，没有条目笔记才新建。附件下的子笔记不接管，仍可查看和手动导出。
+- `read-notes` 通过 `GET /api/users/0/items/<parent>/children` 读取最新笔记与对象版本；
+  创建用 `POST /api/users/0/items`，更新用 `PATCH /api/users/0/items/<noteKey>`，带 `If-Unmodified-Since-Version`。
+  不提供删除操作；412 表示刚刚发生并发修改，要求重新读取，不强写。
+- sidecar 增加可选 `noteSync: { key, parentKey, version, localBase, remoteBase, syncedAt }`。
+  两个 base 是上次同步后的双方文本：只有本软件变 → 推送；只有 Zotero 变 → 拉取；两边都变 → 不覆盖，
+  面板提供「保留本软件，覆盖 Zotero」与「保留 Zotero，覆盖当前正文」。重新同步标注镜像时必须保留这份快照。
+- Markdown 转 HTML 时所有原始 HTML 都转义，不把脚本或 `javascript:` 链接写进 Zotero。支持常用标题、段落、列表、引用、
+  代码、粗斜体、删除线与链接；复杂排版会按可读的 Markdown 文本表达，不承诺完整复刻所有 Vditor 样式。
+- `#pdfref-<id>` 会转成 `zotero://open-pdf/library/items/<attachmentKey>?page=<N>&annotation=<annotationKey>`。
+  Zotero 来源或已回写的本地高亮精确跳到标注；尚未回写的本地高亮跳到对应页。缺附件映射时不生成假链接，
+  结果提示缺失数量。反向同步时带 annotation 的链接还原成 `#pdfref-zotero-<key>`，因此再次推送不会丢失深链。
+
 ## 8. 测试
 
 | 命令 | 覆盖 |
 | --- | --- |
 | `npm run test:zotero` | 合成库：标注→附件→书目、类型映射、缺文字/坏 position、多 PDF 归属、子笔记两种挂法、只读哈希（40 项） |
-| `npm run test:zotero-markup` | 纯逻辑：页码 +1、稳定 id、颜色、合并、幂等/删除/更新、HTML→文本、路径匹配、导出标记（59 项） |
-| `npm run test:zotero-panel` | 面板 SSR：禁用原因、数量、只读、导出幂等、HTML 不进 DOM（17 项） |
+| `npm run test:zotero-markup` | 纯逻辑：页码 +1、稳定 id、颜色、合并、幂等/删除/更新、HTML→文本、路径匹配、导出标记、笔记快照保留（69 项） |
+| `npm run test:zotero-panel` | 面板 SSR：禁用原因、数量、只读、导出幂等、双向入口与冲突选择、HTML 不进 DOM（22 项） |
 | `npm run test:zotero-writeback` | 回写纯逻辑：计划/跳过原因/请求体/落地/合并/文案（41 项） |
-| `npm run test:zotero-local-api` | 假本地 API：探测、授权、单次密钥、部分失败、401/403/429/412（28 项） |
-| `npm run test:web` | 网页桥：授权库、非法 key、路径注入无效、未配置/不存在条目报错、回写转发与坏请求（75 项） |
+| `npm run test:zotero-note-sync` | 双向笔记：Markdown/HTML、PDF 深链、首次关联、三向同步、冲突与假桥端到端（32 项） |
+| `npm run test:zotero-local-api` | 假本地 API：探测、授权、单次密钥、部分失败、401/403/429/412、笔记读取/创建/版本更新（38 项） |
+| `npm run test:web` | 网页桥：授权库、非法 key、路径注入无效、未配置/不存在条目报错、回写与笔记请求转发（77 项） |
 
 ## 9. 真实库只读验收（2026-10-23）
 
@@ -223,5 +249,5 @@ itemNotes.parentItemID       ──► items(书目) 或 itemAttachments.itemID�
   - 只增不删：在软件里删掉一条已回写的高亮，Zotero 里那条仍然存在（要删得去 Zotero 删）；
     改批注也不会同步回 Zotero（P1 不做双向写回）；
   - Zotero 里已存在一条**内容相同**的高亮时，回写仍会新建一条（不去重：Zotero 没有内容指纹）；
-  - 回写要求 Zotero 正在运行且开启本地 API；导入要求退出 Zotero（SQLite 锁），两者要分先后操作；
+  - 回写要求 Zotero 正在运行且开启本地 API；导入在锁库时自动走本机只读 API，无需退出 Zotero；
   - 一次最多 50 条（Zotero 多对象写入上限），更多请分两次点。

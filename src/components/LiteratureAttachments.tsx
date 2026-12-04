@@ -33,8 +33,9 @@ import {
   type PdfAnnotation,
   type PdfAnnotationsFile,
 } from '@/lib/attachments'
-import { annotationStoreId, cachedPdfSource, externalPdfSource, loadPdfSourceCached } from '@/lib/pdfSource'
-import { openZoteroItem, useZoteroMarkup, zoteroKeysOf } from '@/hooks/useZoteroMarkup'
+import { cachedPdfSource, externalPdfSource, loadPdfSourceCached } from '@/lib/pdfSource'
+import { openZoteroItem, useZoteroMarkup, zoteroKeysOf, zoteroMarkupStoreId } from '@/hooks/useZoteroMarkup'
+import { useZoteroNoteSync } from '@/hooks/useZoteroNoteSync'
 import { ZoteroNotesPanel } from '@/components/ZoteroNotesPanel'
 import { appendPdfReference, referencedAnnotationIds } from '@/lib/pdfReference'
 import {
@@ -56,6 +57,8 @@ interface Props {
   onChange: (patch: Partial<Note>) => void
   /** 与文献表 PDF 徽标同一个入口（全屏阅读工作台）；未提供则不显示该按钮 */
   onFullscreenRead?: (noteId: string) => void
+  /** flow 单栏视图下「笔记+PDF」行的固定高度（滚动容器 − 吸顶标题）；null = 保持 flex-1 自适应 */
+  panelRowHeight?: number | null
   children: React.ReactNode
 }
 
@@ -82,7 +85,7 @@ function SnapshotPlaceholder() {
   )
 }
 
-export function LiteratureAttachments({ note, onChange, onFullscreenRead, children }: Props) {
+export function LiteratureAttachments({ note, onChange, onFullscreenRead, panelRowHeight = null, children }: Props) {
   const lit = note.literature
   const supported = attachmentsSupported()
   const fileRef = useRef<HTMLInputElement>(null)
@@ -111,9 +114,10 @@ export function LiteratureAttachments({ note, onChange, onFullscreenRead, childr
     clearLocalPdfMatch(note.id)
     toast('已记到这篇笔记的「本地 PDF」')
   }
-  const externalStoreId = external ? annotationStoreId(note.id, external) : ''
+  const externalStoreId = zoteroMarkupStoreId(note.id, external)
   // Zotero 标注 sidecar 与本地标注同仓库 id：详情页与全屏工作台读到的是同一份
   const markup = useZoteroMarkup({ note, source: external, storeId: externalStoreId })
+  const noteSync = useZoteroNoteSync({ note, storeId: externalStoreId, file: markup.file, onChange })
   /** 没有 Zotero 条目 key、也没同步过的文献不显示这一块（对普通文献只是噪声） */
   const showZoteroMarkup = Boolean(zoteroKeysOf(note).key) || Boolean(markup.file)
   // 字节已经读过（本会话打开过这份 PDF）才出快照：否则打开笔记就要跨桥读整份文件
@@ -444,6 +448,7 @@ export function LiteratureAttachments({ note, onChange, onFullscreenRead, childr
         <ZoteroNotesPanel
           compact
           view={markup}
+          noteSync={noteSync}
           content={note.content}
           onExportNote={exportZoteroNote}
           onExportAnnotation={exportZoteroAnnotation}
@@ -451,22 +456,29 @@ export function LiteratureAttachments({ note, onChange, onFullscreenRead, childr
       )}
 
       {/* 编辑区 + PDF 面板：布局给了挂载点（并列视图）就把面板 portal 到独立一列
-          —— 面板才有上下一整列、图谱也才知道该收窄；没有挂载点（单栏视图、手机端）就就地分栏 */}
+          —— 面板才有上下一整列、图谱也才知道该收窄；没有挂载点（单栏视图、手机端）就就地分栏。
+          就地分栏：PDF 在左、笔记在右（笔记是主编辑对象，放右侧顺手滚动条区）；
+          flow 单栏给了 panelRowHeight 就固定行高（整页滚到位后正好填满标题以下视口），
+          否则保持 flex-1 由外层分列（固定布局下 1/2 高）决定 */}
       {open && pdfSlot ? (
         <div className="flex min-h-0 flex-1 flex-col">{children}</div>
       ) : (
-        <Group orientation="horizontal" className="min-h-0 flex-1">
+        <Group
+          orientation="horizontal"
+          className={panelRowHeight != null ? 'min-h-0 shrink-0' : 'min-h-0 flex-1'}
+          style={panelRowHeight != null ? { height: panelRowHeight } : undefined}
+        >
+          {open && (
+            <>
+              <Panel defaultSize="45%" minSize="25%" className="min-h-0">
+                <div className="flex h-full flex-col border-r bg-background">{pdfPanel}</div>
+              </Panel>
+              <Separator className="w-1 bg-border hover:bg-primary/40" />
+            </>
+          )}
           <Panel defaultSize={open ? '55%' : '100%'} minSize="30%" className="min-h-0">
             {children}
           </Panel>
-          {open && (
-            <>
-              <Separator className="w-1 bg-border hover:bg-primary/40" />
-              <Panel defaultSize="45%" minSize="25%" className="min-h-0">
-                <div className="flex h-full flex-col border-l bg-background">{pdfPanel}</div>
-              </Panel>
-            </>
-          )}
         </Group>
       )}
       {open && pdfSlot && createPortal(<div className="flex h-full min-h-0 flex-col">{pdfPanel}</div>, pdfSlot)}

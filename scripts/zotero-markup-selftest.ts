@@ -3,7 +3,10 @@
  * 不碰真实文件/数据库（那部分在 test:zotero / test:web 里）。
  */
 import assert from 'node:assert/strict'
-import type { PdfAnnotation } from '@/lib/attachments'
+import { readZoteroMarkupFile, type PdfAnnotation } from '@/lib/attachments'
+import { annotationStoreId } from '@/lib/pdfSource'
+import { syncZoteroMarkup, zoteroMarkupStoreId } from '@/hooks/useZoteroMarkup'
+import { emptyLiterature, type Note } from '@/types/note'
 import {
   appendZoteroNoteMarkdown,
   formatZoteroTime,
@@ -12,6 +15,7 @@ import {
   mergeViewerAnnotations,
   normalizePdfPath,
   pageForZoteroAnnotation,
+  pdfRectsToViewport,
   planZoteroMarkupSync,
   plainTextFromZoteroNote,
   samePdfPath,
@@ -111,6 +115,7 @@ check('认不出的颜色用黄色兜底', zoteroColor('red') === '#ffd54a' && z
 // ---- 映射 ----
 const mapped = mapZoteroAnnotation(record())
 check('可画标注映射成 PdfAnnotation', Boolean(mapped) && mapped!.page === 1 && mapped!.anchor.exact === '被高亮的句子')
+check('保留 Zotero PDF 坐标供文本失配时兜底', mapped!.position?.pageIndex === 0 && mapped!.position.rects[0][2] === 10 && mapped!.pageLabel === '1')
 check('颜色/批注/创建时间跟 Zotero 走', mapped!.color === '#ffd400' && mapped!.comment === '批注' && mapped!.createdAt === Date.parse('2025-02-10T11:28:35Z'))
 check('来源信息带附件归属且只读', mapped!.origin?.provider === 'zotero' && mapped!.origin?.readOnly === true &&
   mapped!.origin?.attachmentKey === 'ATTACH01' && mapped!.origin?.dateModified === '2025-02-11T00:00:00Z')
@@ -119,6 +124,11 @@ check('缺文字/坏位置/无页码都不映射', mapZoteroAnnotation(record({ 
   mapZoteroAnnotation(record({ status: 'invalid-position' })) === null &&
   mapZoteroAnnotation(record({ pageIndex: null })) === null)
 check('空文本即使 status=ok 也不画', mapZoteroAnnotation(record({ text: '   ' })) === null)
+const viewportRects = pdfRectsToViewport([[10, 20, 30, 50]], {
+  convertToViewportPoint: (x, y) => [x * 2, 400 - y * 2],
+})
+check('Zotero PDF 坐标换算成视口矩形', JSON.stringify(viewportRects) === JSON.stringify([{ left: 20, top: 300, width: 40, height: 60 }]))
+check('零面积坐标不生成不可见路径', pdfRectsToViewport([[10, 20, 10, 50]], { convertToViewportPoint: (x, y) => [x, y] }).length === 0)
 
 // ---- 合并 ----
 const local: PdfAnnotation = {
@@ -135,6 +145,9 @@ check('计划统计：2 条可画高亮、1 条笔记、1 条跳过', plan.stats
 check('sidecar 记下主附件与 noteId', plan.file.attachmentKey === 'ATTACH01' && plan.file.noteId === 'note-1' && plan.file.syncedAt === 1790000000000)
 check('parentKeys 去重', plan.file.parentKeys.length === 1)
 check('不可画的标注仍留在 sidecar（列表要显示）', plan.file.annotations.length === 3)
+const noteSyncState = { key: 'NOTEKEY1', parentKey: 'PARENT01', version: 3, localBase: 'a', remoteBase: 'b', syncedAt: 1 }
+const withNoteSync = planZoteroMarkupSync({ noteId: 'note-1', bundle, previous: { noteSync: noteSyncState } })
+check('重新同步标注不会丢掉笔记双向同步快照', withNoteSync.file.noteSync === noteSyncState)
 
 const again = planZoteroMarkupSync({ noteId: 'note-1', bundle, now: 1790000000001 })
 check('重复同步完全幂等（只有 syncedAt 变）', (() => {
@@ -234,4 +247,65 @@ check('缺文字/坏位置各有说明', zoteroAnnotationStatusLabel('missing-te
   zoteroAnnotationStatusLabel('invalid-position', 'highlight').includes('位置'))
 check('正常标注没有提示', zoteroAnnotationStatusLabel('ok', 'highlight') === '')
 
-console.log(`\nzoteroMarkup 纯逻辑：${checks}/${checks} 通过`)
+void (async () => {
+  const literatureNote: Note = {
+    id: 'lit/no pdf', title: '没有本机 PDF 的文献', type: 'literature', grade: '', tags: [], content: '',
+    createdAt: 1, updatedAt: 1,
+    literature: { ...emptyLiterature(), zoteroKey: 'PARENT01', zoteroKeys: ['PARENT01'], zoteroPdfCount: 0, zoteroAvailablePdfCount: 0 },
+  }
+  const fallbackId = zoteroMarkupStoreId(literatureNote.id, null)
+  check('无 PDF 时使用安全、稳定的文献级存储 id', /^[a-zA-Z0-9_-]{1,120}$/.test(fallbackId) && fallbackId === zoteroMarkupStoreId(literatureNote.id, null))
+  check('有 PDF 时沿用原存储位置', zoteroMarkupStoreId('note-1', zoteroSource) === annotationStoreId('note-1', zoteroSource))
+
+  const saved = new Map<string, Uint8Array>()
+  const settings = new Map([['kg-vault-dir-v1', 'D:/fake/vault']])
+  const calls: string[] = []
+  const bundleWithoutPdf: ZoteroMarkupBundle = {
+    ...bundle,
+    attachment: { ...primary, exists: false },
+    attachments: bundle.attachments.map((item) => ({ ...item, exists: false })),
+  }
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => settings.get(key) ?? null,
+      setItem: (key: string, value: string) => settings.set(key, String(value)),
+    },
+  })
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      location: { search: '' },
+      knowledgeGraphDesktop: {
+        isElectron: true,
+        isLocalWeb: false,
+        defaultZoteroDb: 'D:/fake/zotero.sqlite',
+        readAttachment: async (_dir: string, rel: string) => saved.get(rel) ?? null,
+        writeAttachment: async (_dir: string, rel: string, data: Uint8Array) => {
+          calls.push(`write:${rel}`)
+          saved.set(rel, new Uint8Array(data))
+        },
+        readZoteroMarkup: async (dbPath: string, key: string, keys: string[]) => {
+          calls.push(`read-markup:${dbPath}:${key}:${keys.join(',')}`)
+          return bundleWithoutPdf
+        },
+      },
+    },
+  })
+
+  const outcome = await syncZoteroMarkup(literatureNote, fallbackId)
+  check('无 PDF 也能同步当前文献的标注与子笔记', outcome.stats.imported === 2 && outcome.stats.notes === 1 && outcome.file.noteId === literatureNote.id)
+  check('无 PDF 同步只调用标注接口并写 sidecar', calls.filter((call) => call.startsWith('read-markup:')).length === 1 && saved.size === 1 && [...saved.keys()].every((name) => name.endsWith('.zotero.json')), calls.join(','))
+
+  const sourceId = zoteroMarkupStoreId(literatureNote.id, zoteroSource)
+  const fallback = await readZoteroMarkupFile(sourceId, fallbackId)
+  check('PDF 可用后仍能回读无 PDF 时同步的数据', fallback?.noteId === literatureNote.id && fallback.syncedAt === outcome.file.syncedAt)
+  const withSource = await syncZoteroMarkup(literatureNote, sourceId)
+  const current = await readZoteroMarkupFile(sourceId, fallbackId)
+  check('有 PDF 后优先读写原位置，不重复或丢失标注', saved.has(`attachments/${sourceId}.zotero.json`) && current?.syncedAt === withSource.file.syncedAt && current.annotations.length === 3)
+
+  console.log(`\nzoteroMarkup 与无 PDF 同步：${checks}/${checks} 通过`)
+})().catch((error) => {
+  console.error(error)
+  process.exitCode = 1
+})

@@ -35,7 +35,7 @@ export function Onboarding({ vaultSupported, onPickVault, onDone }: Props) {
   const fixedByServer = Boolean(desktop?.isLocalWeb)
   const initialZotero = (() => {
     try {
-      return readSetting(ZOTERO_DB_KEY) || desktop?.defaultZoteroDb || ''
+      return fixedByServer ? desktop?.defaultZoteroDb || '' : readSetting(ZOTERO_DB_KEY) || desktop?.defaultZoteroDb || ''
     } catch {
       return desktop?.defaultZoteroDb || ''
     }

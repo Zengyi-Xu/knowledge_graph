@@ -10,6 +10,7 @@
  *   5. debounce：500ms 内不写盘，连续编辑合并成一次
  *   6. 未知字段保留（meta.json 顶层键 / 笔记 front matter 未知字段）
  *   7. 未纳管 md 不读不改不删；删除数恒为 0
+ *   8. UI 写入门禁：单篇/整库只读，修改、删除和批量覆盖不能绕过，普通笔记仍可保存
  *
  * 运行：npm run test:use-notes
  * 只使用 .tmp-vault-test/use-notes/ 下的测试 vault，绝不触碰真实库。
@@ -153,6 +154,7 @@ function mk(title: string, extra: Partial<Note> = {}): Note {
     content: extra.content ?? `正文 ${title}`,
     createdAt,
     updatedAt: extra.updatedAt ?? createdAt,
+    ...(extra.aiGenerated ? { aiGenerated: true } : {}),
     ...(extra.literature ? { literature: extra.literature } : {}),
   }
 }
@@ -443,6 +445,52 @@ async function main() {
     assert.equal(await fs.readFile(path.join(dir, '人物', '在的.md'), 'utf8').then(() => true), true)
   })
 
+  await test('单篇声明超限：UI 只读且拒绝修改/删除；普通笔记仍能保存', async () => {
+    const future = mk('未来', { id: 'future-1' })
+    const plain = mk('普通', { id: 'plain-1' })
+    const futureText = toMarkdown(future).replace('format: kaust-kg-note', 'format: kaust-kg-note\nformatVersion: 99')
+    const { dir } = await makeVault('ui-gate-single', [future, plain], {
+      files: { '人物/未来.md': futureText },
+    })
+    const h = createHarness({ dir })
+    await waitFor(() => h.api.hydrated && h.api.vault.active && h.api.vault.loading === null, '装载完成')
+
+    assert.deepEqual([...h.api.vault.gate.ids], ['future-1'])
+    assert.match(h.api.vault.gate.reason ?? '', /formatVersion 99/)
+    h.api.updateNote('future-1', { content: '不允许的修改' })
+    h.api.deleteNote('future-1')
+    await h.api.flushVault()
+    assert.equal(h.api.notes.find((note) => note.id === 'future-1')!.content, '正文 未来')
+    assert.equal(h.api.vault.savedAt, null, '只有被拦截的操作时不能显示已保存')
+    assert.equal(h.writeCalls.length, 0)
+    assert.equal(await readText(dir, '人物/未来.md'), futureText)
+
+    h.api.updateNote('plain-1', { content: '普通笔记可写' })
+    await waitFor(() => h.api.vault.savedAt !== null, '普通笔记保存成功')
+    assert.ok((await readText(dir, '人物/普通.md')).includes('普通笔记可写'))
+    assert.equal(h.api.notes.length, 2)
+  })
+
+  await test('meta 声明超限：整库只读，新增、合并、替换和删除都不能绕过', async () => {
+    const original = mk('普通', { id: 'plain-1' })
+    const { dir } = await makeVault('ui-gate-vault', [original], { metaExtra: { formatVersion: 99 } })
+    const h = createHarness({ dir })
+    await waitFor(() => h.api.hydrated && h.api.vault.active && h.api.vault.loading === null, '装载完成')
+
+    assert.deepEqual([...h.api.vault.gate.ids], ['plain-1'])
+    assert.match(h.api.vault.gate.reason ?? '', /整个笔记目录只读/)
+    assert.throws(() => h.api.createNote({ title: '绕过门禁' }), /整库只读/)
+    assert.throws(() => h.api.mergeByTitle([mk('合并')]), /整库只读/)
+    assert.throws(() => h.api.replaceAll([]), /整库只读/)
+    h.api.updateNote('plain-1', { title: '绕过门禁' })
+    h.api.deleteNote('plain-1')
+    await h.api.flushVault()
+    assert.equal(h.api.notes[0].title, '普通')
+    assert.equal(h.api.vault.savedAt, null)
+    assert.equal(h.writeCalls.length, 0)
+    assert.equal(await readText(dir, '人物/普通.md'), toMarkdown(original))
+  })
+
   console.log('\nD. 双链、图谱边与批量数据操作')
   await test('标题索引 / wikilink / 图谱边；mergeByTitle 更新与新增', async () => {
     const notes = [
@@ -463,10 +511,15 @@ async function main() {
     // 边无向且去重：甲↔乙 只出现一次
     assert.deepEqual(h.api.edges, [{ source: 'n-a', target: 'n-b' }])
 
-    const merged = h.api.mergeByTitle([{ ...mk('乙', { id: 'ignored' }), content: '乙的新正文' }, mk('丙', { id: 'n-d', type: 'skill', grade: '' })])
-    assert.deepEqual(merged, { added: 1, updated: 1 })
-    assert.equal(h.api.notes.length, 4)
+    const merged = h.api.mergeByTitle([
+      { ...mk('乙', { id: 'ignored' }), content: '乙的新正文' },
+      mk('丙', { id: 'n-d', type: 'skill', grade: '' }),
+      mk('AI 汇总', { id: 'sum-ai', type: 'summary', aiGenerated: true }),
+    ])
+    assert.deepEqual(merged, { added: 2, updated: 1 })
+    assert.equal(h.api.notes.length, 5)
     assert.equal(h.api.notes.find((n) => n.id === 'n-b')!.content, '乙的新正文', '同标题按 id 复用原笔记')
+    assert.equal(h.api.notes.find((n) => n.id === 'sum-ai')!.aiGenerated, true, '导入/合并不能丢 AI 来源字段')
     await waitFor(
       () => h.writeCalls.some((call) => call.writes.some((w) => w.text.includes('乙的新正文'))),
       '合并结果写盘',

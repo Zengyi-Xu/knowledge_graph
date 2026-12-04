@@ -2,9 +2,9 @@
 
 ## 使用
 
-用 Python（推荐 `pythonw`）运行项目根目录的 `启动网页端.pyw`，在默认浏览器打开 `http://127.0.0.1:4173`，桌面不会留下命令窗口，也不经过 Windows Script Host。
-服务在后台运行，关闭它请双击 `停止网页端.wsf`。如果服务已在运行，启动脚本会打开已有网页。旧的 `启动网页端.wsf` 只作为兼容入口保留。
-需要看实时输出或排查问题时，双击 `启动网页端.cmd`（窗口版：使用期间保留窗口，关窗口即停止服务）。
+双击项目根目录唯一启动入口 `启动网页端.pyw`，网页 UI 会显示在 PySide6 Qt 内嵌窗口中，不调用 Chrome、Edge 或系统默认浏览器，也不会留下命令窗口。
+关闭 Qt 窗口会停止本次启动的服务；如果连接的是已有服务，关窗不会停止它，此时可双击 `停止网页端.wsf`。排查问题时查看 `data/temp/qt-web-server.log`。
+需要 Python 3 与 PySide6；缺少依赖时运行 `python -m pip install -r build/web-portable/requirements-qt.txt`。
 
 也可在项目目录运行：
 
@@ -17,14 +17,14 @@ npm run web:local -- --vault "D:\Notes\KnowledgeGraph" --zotero-db "%APPDATA%\Zo
 
 启动脚本优先使用已有的 `D:\BaiduSyncdisk\Bibliotx\Vault`，否则使用已有的
 `%USERPROFILE%\Documents\知识图谱`；两者都不存在时在网页内选择目录，不自动创建空库。
-Zotero 优先使用 `D:\BaiduSyncdisk\Bibliotx\Zotero\zotero.sqlite`，再尝试 `%APPDATA%` 下的库。
+Zotero 优先读取 Zotero profile 中配置的当前数据目录，再尝试 `%USERPROFILE%\Zotero\zotero.sqlite`；只有这些都不存在时才回退到旧同步盘副本。本地网页端始终使用服务端授权的这个路径，忽略浏览器保存的旧路径。
 已有的 Literature、Archive、Inform 和 Zotero storage 目录会作为本地 PDF 目录授权。
 也可先设置 `KG_VAULT_DIR` 与
 `KG_ZOTERO_DB` 环境变量。网页顶栏显示当前完整路径，切换库用「选择目录」输入已有目录的绝对路径。
 
 笔记仍保存为原目录里的 `.md` 和 `meta.json`，人物、项目、技能、学习、其他、文献文件夹继续保留。
 附件保存在 `attachments/`；JSON 同步快照保存在 `sync/notes.json` 或用户选择的本地 JSON 文件。
-网页设置由当前浏览器保存，笔记正文由本地服务直接读写 vault。
+默认入口的网页设置保存在 `data/qt-profile`，缓存位于 `data/qt-cache`；笔记正文由本地服务直接读写 vault。
 应用保留 Zotero 数据库只读访问、附件/PDF/标注与双向文件同步能力。
 
 ## 文献表
@@ -54,13 +54,13 @@ Zotero 优先使用 `D:\BaiduSyncdisk\Bibliotx\Zotero\zotero.sqlite`，再尝试
 - **标题清洗**（仅显示层，不改数据）：解 HTML 实体、去 `<sub>` 等内联标签、去 `$…$` 定界符（含反斜杠的 LaTeX 保持原样）、去站点尾缀。
 
 本地服务仅监听 `127.0.0.1`，文件接口校验页面来源、Host 和每次启动生成的访问令牌；外部网站不能直接调用。
-DOI/arXiv 导入与手动 AI 调用沿用原功能的网络请求。普通笔记读取和编辑在本机完成。
+DOI/arXiv 导入需要网络请求。普通笔记读取、编辑和 PDF 划词都在本机完成。当前 GUI 已撤下 AI 助手，不会因笔记或 PDF 操作调用模型；保留的网关实现只有在以后明确恢复助手入口后才参与问答。
 更换浏览器时重新选择同一个 vault 即可；浏览器设置与旧 Electron 设置互相独立。
 
 ## 启动与写盘保护
 
 首先读取索引和普通笔记，文献正文在界面出现后按批次加载，文件读取最多 32 个并发。
-图谱、文献视图、引用引擎、AI 面板、PDF 和新编辑器均按需加载。
+图谱、文献视图、引用引擎、PDF 和新编辑器均按需加载；研究助手入口已撤下，不会加载其面板或 PDF 文本提取链。
 
 文献尚未完整加载时，可编辑已出现的普通笔记；写盘暂存等待，完整导入、导出和全库 JSON 同步暂停。
 所有正文读完并完成目录核对后才解除写盘保护，避免未加载文献被误当成已删除。
@@ -96,6 +96,7 @@ npm run zotero:sync -- --vault "<vault>" --db "<zotero.sqlite>" --apply      # �
 ```
 
 - 只读打开 Zotero；排除附件/批注/笔记；匹配顺序 `zoteroKeys/zoteroKey` > DOI > 标题归一化。
+  无需退出 Zotero：SQLite 锁库时自动通过本机只读 API 完整分页读取，关闭 Zotero 时仍直读数据库。
 - Zotero 库里的重复条目先归并成一个同步单元：多个 key 落到同一篇笔记的 `zoteroKeys`，**重复执行不会新建重复文献**。
 - dry-run 的报告默认落系统临时目录（`--report` 可指定）；`--apply` 备份到 `.backups/zotero-import-<时间戳>/`，删除数必须为 0，未纳管 md 一律不碰。
 - 索引里登记、磁盘上读不到的文件（同步盘离线等）会**直接中止同步**，避免重建 `meta.json` 时丢索引；确认是永久删除后加 `--allow-missing`。

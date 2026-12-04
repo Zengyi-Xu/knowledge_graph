@@ -29,8 +29,9 @@ contextBridge.exposeInMainWorld('knowledgeGraphDesktop', {
   writeClipboardRtf: (rtf, text) => ipcRenderer.invoke('clipboard:write-rtf', { rtf, text }),
   chooseOpenAttachment: () => ipcRenderer.invoke('attachments:choose-open'),
   chooseSaveAttachment: (defaultName) => ipcRenderer.invoke('attachments:choose-save', { defaultName }),
+  downloadPdf: (url) => ipcRenderer.invoke('pdf:download', { url }),
 
-  // Zotero：只读同步 zotero.sqlite（需先退出 Zotero 释放锁）
+  // Zotero：SQLite 空闲时直读，锁库时自动通过本机只读 API 同步
   readZotero: (dbPath) => ipcRenderer.invoke('zotero:read', { dbPath }),
   openZoteroPdf: (dbPath, zoteroKey, zoteroKeys) => ipcRenderer.invoke('zotero:open-pdf', { dbPath, zoteroKey, zoteroKeys }),
   readZoteroPdf: (dbPath, zoteroKey, zoteroKeys) => ipcRenderer.invoke('zotero:read-pdf', { dbPath, zoteroKey, zoteroKeys }),

@@ -17,8 +17,8 @@ interface Props {
 /**
  * 「关系」抽屉：反向链接 + 本文大纲 + 缺失链接。
  *
- * 反链是**打开时算一次**（扫全库 2000 篇正文），不跟着每次按键重算 —— 抽屉开着编辑时
- * 每敲一个字重扫 8MB 会明显卡。切笔记 / 重新打开会重算；大纲跟着正文实时变。
+ * 反链在编辑停止 300ms 后重扫；连续输入不会每个按键都扫一遍全库。
+ * 切笔记 / 重新打开也走同一调度；大纲跟着正文实时变。
  */
 export function NoteRelations({ open, note, allNotes, onClose, onOpenNote, onJumpHeading }: Props) {
   const [backlinks, setBacklinks] = useState<Backlink[]>([])
@@ -28,17 +28,14 @@ export function NoteRelations({ open, note, allNotes, onClose, onOpenNote, onJum
   useEffect(() => {
     if (!open) return
     let cancelled = false
-    // 让出一帧再扫，打开抽屉不卡住点击动画
     const timer = window.setTimeout(() => {
       if (!cancelled) setBacklinks(backlinksOf(allNotes, note))
-    }, 0)
+    }, 300)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
     }
-    // 只用 id / 标题定位目标；正文和 allNotes 每次编辑都变，故意不作依赖（见上方注释）
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, note.id, note.title])
+  }, [open, note, allNotes])
 
   useEffect(() => {
     if (!open) return

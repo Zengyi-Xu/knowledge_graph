@@ -47,7 +47,15 @@ export function installKatexDocumentStyles(): void {
   document.head.appendChild(style)
 }
 
+/** 渲染结果缓存：Vditor 每次输入都会重建含公式的块，同一条 tex 反复重渲染是打字抖动的
+ *  主要开销；缓存后重复命中只是同帧写回同一份 HTML。键含 display 标志（同一 tex 两种模式结果不同）。 */
+const renderCache = new Map<string, { html: string; error: boolean }>()
+
 function renderExpression(expression: MathExpression): { html: string; error: boolean } {
+  const cacheKey = `${expression.display ? 'D' : 'I'}:${expression.tex}`
+  const cached = renderCache.get(cacheKey)
+  if (cached) return cached
+  let result: { html: string; error: boolean }
   try {
     const html = katex.renderToString(expression.tex, {
       displayMode: expression.display,
@@ -62,10 +70,13 @@ function renderExpression(expression: MathExpression): { html: string; error: bo
         '\\Z': '\\mathbb{Z}',
       },
     })
-    return { html, error: html.includes('katex-error') }
+    result = { html, error: html.includes('katex-error') }
   } catch {
-    return { html: '', error: true }
+    result = { html: '', error: true }
   }
+  if (renderCache.size > 1000) renderCache.clear()
+  renderCache.set(cacheKey, result)
+  return result
 }
 
 /**
@@ -106,6 +117,9 @@ export function hydrateVditorMath(root: HTMLElement): void {
     const rendered = renderExpression(expression)
     preview.dataset.kgTex = tex
     preview.dataset.mathError = String(rendered.error)
+    // Vditor 原生渲染成功时也写 data-math（表示「已渲染」）：撤销栈快照据此还原 tex 文本，
+    // 而不是把快照里的预览清空（没有它 getAttribute 拿到 null）。
+    preview.dataset.math = tex
     preview.classList.toggle('kg-math-display', expression.display)
     preview.classList.toggle('kg-math-inline', !expression.display)
     if (rendered.error) {

@@ -1,6 +1,6 @@
 # vault 安全写入门禁（formatVersion / minimumWriterVersion / requiredCapabilities）
 
-状态：**已接线并全绿**（2026-10-15 解冻 vault-format / desktop-bridge，打标策略 B；`npm run test:vault-gate` 43 项通过）。
+状态：**已接线并全绿**（2026-10-15 解冻 vault-format / desktop-bridge，打标策略 B；2026-11-06 增加 `aiGenerated` 后 `npm run test:vault-gate` 44 项通过；2026-11-09 修复 UI 判定空集合的问题，`test:use-notes` 12 项通过）。
 改动落在 `src/lib/vaultFormat.ts`（声明序列化、未知字段合并、只读排除、meta 声明）、`src/lib/vaultGate.ts`（判定层，
 已登记为冻结单元）、`electron/vaultFs.cjs`（落盘前最后一道防线）、`src/hooks/useNotes.ts` 与 `NoteEditor` /
 `DataSafetyStatus`（只读打开与提示）。
@@ -26,14 +26,14 @@
 | `minimumWriterVersion` | 这篇的数据要求的最低写入方能力修订号（`WRITER_VERSION`） | 0（无要求） |
 | `requiredCapabilities` | 能力名数组（= front matter 字段名），写入方必须能重新生成这些字段 | 空（无要求） |
 
-- 本客户端：`formatVersion = 2`、`WRITER_VERSION = 2`、能力 `zoteroKeys` / `localPdf`
-  （2026-10-13 丢的就是这两个，所以它们是第一批能力）。
+- 本客户端：`formatVersion = 2`、`WRITER_VERSION = 2`、能力 `zoteroKeys` / `localPdf` / `aiGenerated`
+  （前两个是 2026-10-13 事故后的首批能力；`aiGenerated` 于 2026-11-06 加入，防止旧客户端抹掉汇总来源）。
 - 能力名 = 字段名，将来加字段就加能力：`requiredCapabilitiesFor(note)` 只看这篇真的带了哪些数据，
   所以**只有带这些数据的笔记才会被打标**。
 - 认不出来的一律按「更高版本」处理（`formatVersion: 高` / `0` / `2.5` → 只读）：宁可只读，不要覆盖未知格式。
 - 老 vault（无声明）保持可写 —— 不做迁移、不因为门禁把老库锁死。
 
-## 判定与过滤（`src/lib/vaultGate.ts`，纯函数，不冻结）
+## 判定与过滤（`src/lib/vaultGate.ts`，纯函数；冻结单元 `vault-gate`）
 
 | 函数 | 作用 |
 | --- | --- |

@@ -32,6 +32,8 @@ export type ZoteroLocalApiErrorCode =
   | 'rate-limited'
   | 'locked'
   | 'server-changed'
+  | 'conflict'
+  | 'not-found'
   | 'bad-request'
   | 'failed'
 
@@ -57,6 +59,7 @@ export interface ZoteroLocalApiSaved {
   index: number
   id: string
   key: string
+  version?: number
 }
 
 export interface ZoteroLocalApiFailure {
@@ -74,12 +77,32 @@ export interface ZoteroLocalApiWrite {
   error?: string
 }
 
-export type ZoteroLocalApiResult = ZoteroLocalApiStatus | ZoteroLocalApiAuthorize | ZoteroLocalApiWrite
+export interface ZoteroLocalApiReadNotes {
+  action: 'read-notes'
+  ok: boolean
+  parentKey: string
+  notes: import('@/lib/zoteroMarkup').ZoteroNoteRecord[]
+  code?: ZoteroLocalApiErrorCode
+  error?: string
+}
+
+export interface ZoteroLocalApiWriteNote {
+  action: 'write-note'
+  ok: boolean
+  saved: ZoteroLocalApiSaved[]
+  failed: ZoteroLocalApiFailure[]
+  code?: ZoteroLocalApiErrorCode
+  error?: string
+}
+
+export type ZoteroLocalApiResult = ZoteroLocalApiStatus | ZoteroLocalApiAuthorize | ZoteroLocalApiWrite | ZoteroLocalApiReadNotes | ZoteroLocalApiWriteNote
 
 export type ZoteroLocalApiRequest =
   | { action: 'status' }
   | { action: 'authorize' }
   | { action: 'write'; attachmentKey: string; annotations: ZoteroWriteAnnotation[] }
+  | { action: 'read-notes'; parentKey: string }
+  | { action: 'write-note'; parentKey: string; noteKey?: string; version?: number; html: string }
 
 // ---------------------------------------------------------------------------
 // 挑选与请求体

@@ -191,6 +191,7 @@ export function createNotesFrom(partials: Partial<Note>[], now = Date.now()): No
     content: partial.content ?? '',
     createdAt: now,
     updatedAt: now,
+    ...(partial.aiGenerated ? { aiGenerated: true } : {}),
     ...(partial.literature ? { literature: partial.literature } : {}),
   }))
 }
@@ -230,6 +231,7 @@ export function mergeNotesByTitle(
       tags: Array.isArray(raw.tags) ? raw.tags : note.tags,
       content: raw.content,
       updatedAt: now,
+      ...(raw.aiGenerated ? { aiGenerated: true } : {}),
       ...(raw.literature ? { literature: raw.literature } : {}),
     }
   })
@@ -244,6 +246,7 @@ export function mergeNotesByTitle(
       content: raw.content,
       createdAt: raw.createdAt ?? now,
       updatedAt: raw.updatedAt ?? now,
+      ...(raw.aiGenerated ? { aiGenerated: true } : {}),
       ...(raw.literature ? { literature: raw.literature } : {}),
     })
     added++
@@ -264,6 +267,7 @@ export function sanitizeIncomingNotes(incoming: Note[], now = Date.now()): Note[
       content: note.content,
       createdAt: note.createdAt ?? now,
       updatedAt: note.updatedAt ?? now,
+      ...(note.aiGenerated ? { aiGenerated: true } : {}),
       ...(note.literature ? { literature: note.literature } : {}),
     }))
 }

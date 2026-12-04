@@ -17,7 +17,7 @@ export function DoiImportDialog({
 }: {
   open: boolean
   onClose: () => void
-  onImport: (items: ImportedLit[]) => void
+  onImport: (items: ImportedLit[]) => void | Promise<void>
 }) {
   const [value, setValue] = useState('')
   const [busy, setBusy] = useState(false)
@@ -29,7 +29,7 @@ export function DoiImportDialog({
     try {
       const { importFromArxiv, importFromDoi } = await import('@/lib/literature')
       const lit = looksLikeArxivId(id) ? await importFromArxiv(id) : await importFromDoi(id)
-      onImport([lit])
+      await onImport([lit])
       setValue('')
       onClose()
     } catch (e) {
@@ -46,7 +46,7 @@ export function DoiImportDialog({
           <DialogTitle>按 DOI / arXiv 导入</DialogTitle>
         </DialogHeader>
         <div className="space-y-2 text-sm text-muted-foreground">
-          <p>输入 DOI（如 10.1038/s41586-020-2649-2）或 arXiv 编号（如 2401.12345），自动抓取元数据并创建文献笔记。</p>
+          <p>输入 DOI（如 10.1038/s41586-020-2649-2）或 arXiv 编号（如 2401.12345），自动抓取元数据、创建文献笔记；优先从 DOI 出版方页面下载本机网络可访问的 PDF，失败后尝试开放获取镜像。</p>
           <Input
             value={value}
             onChange={(e) => setValue(e.target.value)}

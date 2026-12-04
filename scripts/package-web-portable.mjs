@@ -57,7 +57,7 @@ if (!args.includes('--zip-only')) {
   }
   await build({
     absWorkingDir: root,
-    entryPoints: ['electron/vaultFs.cjs', 'electron/attachmentFs.cjs', 'electron/zoteroFs.cjs', 'electron/zoteroLocalApi.cjs', 'electron/aiGateway.cjs'],
+    entryPoints: ['electron/vaultFs.cjs', 'electron/attachmentFs.cjs', 'electron/zoteroFs.cjs', 'electron/zoteroLocalApi.cjs', 'electron/aiGateway.cjs', 'electron/pdfDownload.cjs'],
     bundle: true, platform: 'node', format: 'cjs', target: 'node24', external: ['better-sqlite3'],
     outdir: path.join(stage, 'electron'), outExtension: { '.js': '.cjs' }, logLevel: 'warning',
   })

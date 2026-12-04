@@ -91,7 +91,7 @@ const dom = spawnSync(
     '--no-first-run',
     '--no-default-browser-check',
     '--window-size=1280,900',
-    '--virtual-time-budget=15000',
+    '--virtual-time-budget=30000',
     `--user-data-dir=${profile}`,
     '--dump-dom',
     'file:///' + PAGE.replace(/\\/g, '/'),

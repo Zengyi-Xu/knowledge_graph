@@ -74,7 +74,10 @@ export function useVaultWatcher({ ledger, session, setNotes }: VaultWatcherOptio
 
     if (changedOwned.length === 0 && removedOwned.length === 0) {
       ledger.filesRef.current = snapshot()
-      if (metaChanged) ledger.metaRef.current = listing.meta ?? ''
+      if (metaChanged) {
+        ledger.metaRef.current = listing.meta ?? ''
+        setExternalAt(Date.now())
+      }
       ledger.ui.setUnmanaged(unmanaged)
       return
     }

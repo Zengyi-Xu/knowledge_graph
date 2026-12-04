@@ -42,6 +42,14 @@ await esbuild.build({
   jsx: 'automatic',
   alias: { '@': './src' },
   absWorkingDir: ROOT,
+  plugins: [{
+    name: 'asset-url',
+    setup(build) {
+      // pdfjs 的 ?url 导入：测试里只保留地址，实际 worker 由生产构建验证
+      build.onResolve({ filter: /\?url$/ }, (a) => ({ path: a.path.replace(/\?url$/, ''), namespace: 'asset-url' }))
+      build.onLoad({ filter: /.*/, namespace: 'asset-url' }, (a) => ({ contents: `export default ${JSON.stringify(a.path)}`, loader: 'js' }))
+    },
+  }],
   outfile: BUNDLE,
   logLevel: 'warning',
 })

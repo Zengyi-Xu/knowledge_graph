@@ -64,7 +64,11 @@
       input.click()
     }),
     chooseSaveAttachment: async () => null,
-    readZotero: (dbPath) => call('zotero:read', { dbPath: dbPath || config.zoteroDb || '' }),
+    downloadPdf: async (url) => {
+      const result = await call('pdf:download', { url })
+      return { ...result, data: fromBase64(result.data) }
+    },
+    readZotero: () => call('zotero:read', { dbPath: config.zoteroDb || '' }),
     // 网页端不能指定数据库/文件路径：服务端只用启动时 --zotero-db 授权的库解析 PDF
     openZoteroPdf: (_dbPath, zoteroKey, zoteroKeys) => call('zotero:open-pdf', { zoteroKey, zoteroKeys }),
     readZoteroPdf: async (_dbPath, zoteroKey, zoteroKeys) => {
@@ -73,7 +77,7 @@
     },
     // 标注与子笔记（只读）：附件归属由服务端从授权的 Zotero 库解析
     readZoteroMarkup: (_dbPath, zoteroKey, zoteroKeys) => call('zotero:read-markup', { zoteroKey, zoteroKeys }),
-    // Zotero 10+ 本地写入（只增）：服务端持密钥并连 127.0.0.1:23119
+    // Zotero 10+ 本地 API：高亮只增；条目笔记可读、创建和带版本更新，服务端持密钥
     zoteroLocalApi: (request) => call('zotero:local-api', request ?? {}),
     // 笔记 localPdf 字段记录的 PDF：服务端只允许白名单目录内的 .pdf
     openExternalFile: (filePath) => call('file:open-external', { path: filePath }),

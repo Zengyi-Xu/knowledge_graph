@@ -6,6 +6,7 @@ import { uid } from '@/types/note'
 import { resolvedVaultDir } from '@/lib/vaultFs'
 import { capability } from '@/lib/capabilities'
 import type { ZoteroAnnotationRecord, ZoteroAttachmentInfo, ZoteroNoteRecord, ZoteroMarkupSkipped } from '@/lib/zoteroMarkup'
+import type { ZoteroNoteSyncState } from '@/lib/zoteroNoteSync'
 
 /**
  * PDF 坐标（与 Zotero 的 `annotationPosition` 同款）：`pageIndex` 从 0 开始，
@@ -60,6 +61,23 @@ export interface PdfAnnotationsFile {
 
 export const PDF_ANNOTATIONS_FORMAT = 'kaust-kg-pdf-annotations'
 
+/** 普通划选与高亮共用的摘录区；独立 sidecar，不参与 Zotero 标注回写。 */
+export interface PdfQuote {
+  id: string
+  page: number
+  anchor: { exact: string; prefix: string; suffix: string }
+  createdAt: number
+}
+
+export interface PdfQuotesFile {
+  format: 'kaust-kg-pdf-quotes'
+  version: 1
+  fileName: string
+  items: PdfQuote[]
+}
+
+export const PDF_QUOTES_FORMAT = 'kaust-kg-pdf-quotes'
+
 /**
  * Zotero 标注 / 子笔记 sidecar（`attachments/<storeId>.zotero.json`）。
  * 与本地 `.annotations.json` 完全独立：同步只替换这一份，绝不覆盖用户自己画的高亮。
@@ -77,6 +95,8 @@ export interface ZoteroMarkupFile {
   notes: ZoteroNoteRecord[]
   skipped: ZoteroMarkupSkipped
   syncedAt: number
+  /** 当前正文与一条 Zotero 条目笔记的双向同步快照 */
+  noteSync?: ZoteroNoteSyncState
 }
 
 export const ZOTERO_MARKUP_FORMAT = 'kaust-kg-zotero-markup'
@@ -101,8 +121,9 @@ function api() {
 
 const pdfRel = (id: string) => `attachments/${id}.pdf`
 const annRel = (id: string) => `attachments/${id}.annotations.json`
+const quoteRel = (id: string) => `attachments/${id}.quotes.json`
 const zoteroMarkupRel = (id: string) => `attachments/${id}.zotero.json`
-/** 一层安全文件名：storeId 由 annotationStoreId() 生成，这里再兜一道，绝不接受路径片段 */
+/** 一层安全文件名：storeId 由 PDF 或文献级镜像规则生成，这里再兜一道，绝不接受路径片段 */
 const STORE_ID_RE = /^[a-zA-Z0-9_-]{1,120}$/
 
 /** 列出附件目录（attachments/ 内全部文件） */
@@ -112,19 +133,22 @@ export async function listAttachmentFiles(): Promise<{ name: string; mtimeMs: nu
 }
 
 /** 添加 PDF：写入 attachments/<id>.pdf 并建一个带原始文件名的空标注 JSON；返回附件 id */
-export async function addPdfToVault(file: File): Promise<string> {
+export async function addPdfDataToVault(data: Uint8Array, fileName: string): Promise<string> {
   const { desk, dir } = api()
   const id = uid()
-  const data = new Uint8Array(await file.arrayBuffer())
   await desk.writeAttachment(dir, pdfRel(id), data)
   const ann: PdfAnnotationsFile = {
     format: PDF_ANNOTATIONS_FORMAT,
     version: 1,
-    fileName: file.name,
+    fileName,
     items: [],
   }
   await desk.writeAttachment(dir, annRel(id), new TextEncoder().encode(JSON.stringify(ann, null, 2)))
   return id
+}
+
+export async function addPdfToVault(file: File): Promise<string> {
+  return addPdfDataToVault(new Uint8Array(await file.arrayBuffer()), file.name)
 }
 
 /** 读取 PDF 二进制；不存在返回 null */
@@ -153,11 +177,32 @@ export async function readAnnotations(id: string): Promise<PdfAnnotationsFile | 
   }
 }
 
-/** 删除附件：PDF 与标注 JSON 一起删（级联） */
+/** 保存引用区（整个 JSON 原子替换），与高亮、Zotero sidecar 分开。 */
+export async function savePdfQuotes(id: string, json: PdfQuotesFile): Promise<void> {
+  const { desk, dir } = api()
+  await desk.writeAttachment(dir, quoteRel(id), new TextEncoder().encode(JSON.stringify(json, null, 2)))
+}
+
+/** 读取引用区；旧 PDF 没有 sidecar 时返回空列表。 */
+export async function readPdfQuotes(id: string): Promise<PdfQuotesFile | null> {
+  const { desk, dir } = api()
+  const data = await desk.readAttachment(dir, quoteRel(id))
+  if (!data) return null
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(data)) as PdfQuotesFile
+    if (parsed?.format !== PDF_QUOTES_FORMAT || !Array.isArray(parsed.items)) return null
+    return { fileName: parsed.fileName ?? '', items: parsed.items, format: PDF_QUOTES_FORMAT, version: 1 }
+  } catch {
+    return null
+  }
+}
+
+/** 删除附件：PDF、标注与引用 JSON 一起删（级联） */
 export async function removeAttachment(id: string): Promise<void> {
   const { desk, dir } = api()
   await desk.removeAttachment(dir, pdfRel(id))
   await desk.removeAttachment(dir, annRel(id))
+  await desk.removeAttachment(dir, quoteRel(id))
 }
 
 /** 用系统默认程序打开本地 PDF（如外部 PDF 阅读器）；返回错误信息（成功为 null） */
@@ -174,10 +219,11 @@ export async function openPdfExternal(id: string): Promise<string | null> {
  * 读取 Zotero 标注 sidecar；不存在或格式不对返回 null。
  * 与本地标注分开存放，所以旧版本写本地标注时不会覆盖已同步的 Zotero 数据。
  */
-export async function readZoteroMarkupFile(storeId: string): Promise<ZoteroMarkupFile | null> {
+export async function readZoteroMarkupFile(storeId: string, fallbackStoreId?: string): Promise<ZoteroMarkupFile | null> {
   if (!STORE_ID_RE.test(storeId)) return null
   const { desk, dir } = api()
   const data = await desk.readAttachment(dir, zoteroMarkupRel(storeId))
+  if (!data && fallbackStoreId && fallbackStoreId !== storeId) return readZoteroMarkupFile(fallbackStoreId)
   if (!data) return null
   try {
     const parsed = JSON.parse(new TextDecoder().decode(data)) as ZoteroMarkupFile
@@ -189,6 +235,7 @@ export async function readZoteroMarkupFile(storeId: string): Promise<ZoteroMarku
       attachmentKey: typeof parsed.attachmentKey === 'string' ? parsed.attachmentKey : '',
       attachmentPath: typeof parsed.attachmentPath === 'string' ? parsed.attachmentPath : '',
       syncedAt: Number(parsed.syncedAt) || 0,
+      noteSync: parsed.noteSync && typeof parsed.noteSync.key === 'string' ? parsed.noteSync : undefined,
       skipped: {
         unsupportedType: Number(parsed.skipped?.unsupportedType) || 0,
         missingText: Number(parsed.skipped?.missingText) || 0,

@@ -93,9 +93,12 @@
 .kg-vditor .vditor-reset .kg-wiki-bracket { font-size: 0; }
 .kg-vditor .vditor-reset .kg-wiki-missing { margin-left: 2px; opacity: 0.6; }
 
-/* 悬停块时出现的块操作条（折叠/删除/设锚点 ID）会遮挡正文、删除易误触，隐藏 */
+/* 表格增删行列、链接和图片属性等都使用这个弹层；保持 Vditor 自己的显隐状态。
+   窄屏允许横向滚动，避免最右侧的行列输入框被裁掉。 */
 .kg-vditor .vditor-wysiwyg .vditor-panel {
-  display: none !important;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
 }
 
 /* 标题左侧的 H1-H6 标记默认隐藏，悬停该标题时才显示（Word 式干净排版） */

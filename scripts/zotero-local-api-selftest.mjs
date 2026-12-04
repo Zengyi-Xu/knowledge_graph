@@ -1,9 +1,10 @@
 /**
  * Zotero 本地写入 API 客户端自测：用假服务器模拟 Zotero 10+ 的
- * `GET /api/`、`POST /api/local/authorize`、`POST /api/users/0/items`。
+ * `GET /api/`、授权、条目写入，以及条目笔记 children 读取与 PATCH 更新。
  *
  * 覆盖：探测、Server ID、授权（允许/拒绝/限流）、单次密钥消费、长期密钥复用、
- * 部分失败映射、401 重授权、412 换库、参数校验、连不上时的提示、请求体字段顺序。
+ * 部分失败映射、401 重授权、412 换库/对象冲突、参数校验、笔记版本与请求体字段顺序，
+ * 以及只读分页完整性和提前结束时的失败保护。
  */
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -32,6 +33,8 @@ const state = {
   authorizeHeaders: [],
   writes: [],
   writeHeaders: [],
+  notePatches: [],
+  noteConflictNext: false,
 }
 
 const server = http.createServer((req, res) => {
@@ -66,6 +69,36 @@ const server = http.createServer((req, res) => {
       state.rememberNext = false
       return send(200, { key, remember })
     }
+    if (req.method === 'GET' && req.url.startsWith('/api/users/0/items/PARENT01/children')) {
+      return send(200, [
+        { key: 'NOTEKEY1', version: 7, data: { key: 'NOTEKEY1', version: 7, itemType: 'note', parentItem: 'PARENT01', note: '<div class="zotero-note"><p>条目笔记</p></div>', dateAdded: '2026-01-01T00:00:00Z', dateModified: '2026-01-02T00:00:00Z' } },
+        { key: 'ATTACH01', data: { key: 'ATTACH01', itemType: 'attachment', parentItem: 'PARENT01' } },
+      ], { 'Total-Results': '2' })
+    }
+    if (req.method === 'GET' && req.url.startsWith('/api/users/0/items/PAGED001/children')) {
+      const start = Number(new URL(req.url, 'http://127.0.0.1').searchParams.get('start')) || 0
+      const body = Array.from({ length: Math.max(0, Math.min(100, 101 - start)) }, (_, index) => ({
+        key: `PAGE${String(start + index).padStart(4, '0')}`,
+        data: { key: `PAGE${String(start + index).padStart(4, '0')}`, itemType: 'note' },
+      }))
+      return send(200, body, { 'Total-Results': '101' })
+    }
+    if (req.method === 'GET' && req.url.startsWith('/api/users/0/items/TRUNC001/children')) {
+      const start = Number(new URL(req.url, 'http://127.0.0.1').searchParams.get('start')) || 0
+      return send(200, start ? [] : [{ key: 'TRUNC01', data: { key: 'TRUNC01' } }], { 'Total-Results': '2' })
+    }
+    if (req.method === 'PATCH' && req.url === '/api/users/0/items/NOTEKEY1') {
+      const key = String(req.headers['zotero-api-key'] || '')
+      const record = state.keys.get(key)
+      if (!record || record.consumed) return send(401, { error: 'no key' })
+      state.notePatches.push({ body, headers: req.headers })
+      if (state.noteConflictNext) {
+        state.noteConflictNext = false
+        return send(412, { error: 'version conflict' })
+      }
+      res.writeHead(204, { 'Last-Modified-Version': '8', 'Zotero-Server-ID': SERVER_ID })
+      return res.end()
+    }
     if (req.method === 'POST' && req.url === '/api/users/0/items') {
       state.writeHeaders.push(req.headers)
       if (state.force401Next) {
@@ -84,7 +117,8 @@ const server = http.createServer((req, res) => {
       if (req.headers['zotero-server-id'] !== SERVER_ID) return send(428, { error: 'no server id' })
       if (!record.remember) record.consumed = true
       state.writes.push(body)
-      const successful = { 0: { key: 'NEWKEY01', version: 5 } }
+      const isNote = body[0]?.itemType === 'note'
+      const successful = { 0: { key: isNote ? 'NOTEKEY2' : 'NEWKEY01', version: isNote ? 4 : 5, data: { key: isNote ? 'NOTEKEY2' : 'NEWKEY01', version: isNote ? 4 : 5 } } }
       if (body.length > 1 && !state.omitSecond) successful[1] = { key: 'NEWKEY02', version: 5 }
       return send(200, { successful, unchanged: {}, failed: {} })
     }
@@ -119,6 +153,16 @@ const status = await api.status()
 check('探测到本地 API 与 Server ID', status.action === 'status' && status.available === true && status.serverId === SERVER_ID)
 check('Zotero 10+ 标记为可写', status.writeSupported === true && status.version === '3')
 check('探测失败时不冒充可用', (await createZoteroLocalApi({ baseUrl: 'http://127.0.0.1:1/api/', timeoutMs: 800 }).status()).available === false)
+
+// ---- 条目笔记读取 ----
+const readNotes = await api.readNotes({ parentKey: 'PARENT01' })
+check('本地 API 读取条目子笔记并保留对象版本', readNotes.ok && readNotes.notes.length === 1 && readNotes.notes[0].key === 'NOTEKEY1' && readNotes.notes[0].version === 7)
+check('条目笔记读取不混入 PDF 附件', readNotes.notes.every((note) => note.parentKey === 'PARENT01' && note.html.includes('条目笔记')))
+check('非法父条目 key 直接拒绝', (await api.readNotes({ parentKey: '../items' })).code === 'bad-request')
+const paged = await api.readAll('users/0/items/PAGED001/children')
+check('只读接口完整翻页，不把第一页当成全库', paged.ok && paged.items.length === 101 && new Set(paged.items.map((item) => item.key)).size === 101)
+const truncated = await api.readAll('users/0/items/TRUNC001/children')
+check('分页提前结束会明确失败，不保存不完整同步', !truncated.ok && truncated.error.includes('不完整'))
 
 // ---- 未授权 ----
 const deniedWrite = await api.write({ attachmentKey: 'ATTACH01', annotations: [annotation('a1')] })
@@ -196,6 +240,21 @@ await api3.authorize()
 await api3.write({ attachmentKey: 'ATTACH01', annotations: [annotation('g1', { color: 'yellow' })] })
 const fallbackColor = state.writes.at(-1)[0].annotationColor
 check('非法颜色回退成 Zotero 默认黄', fallbackColor === '#ffd400')
+
+// ---- 条目笔记创建 / 带版本更新 ----
+const badVersion = await api3.writeNote({ parentKey: 'PARENT01', noteKey: 'NOTEKEY1', version: 0, html: '<p>x</p>' })
+check('更新笔记缺对象版本时拒绝且不发请求', badVersion.code === 'bad-request' && state.notePatches.length === 0)
+const patched = await api3.writeNote({ parentKey: 'PARENT01', noteKey: 'NOTEKEY1', version: 7, html: '<div class="zotero-note"><p>更新</p></div>' })
+check('PATCH 更新已有条目笔记并返回新版本', patched.ok && patched.saved[0].key === 'NOTEKEY1' && patched.saved[0].version === 8)
+check('更新只提交 note 与 version，并带乐观锁请求头', state.notePatches[0].body.note.includes('更新') && state.notePatches[0].body.version === 7 && state.notePatches[0].headers['if-unmodified-since-version'] === '7')
+state.noteConflictNext = true
+const conflict = await api3.writeNote({ parentKey: 'PARENT01', noteKey: 'NOTEKEY1', version: 7, html: '<p>conflict</p>' })
+check('对象版本冲突返回 conflict，不冒充写入成功', conflict.code === 'conflict' && conflict.saved.length === 0)
+const created = await api3.writeNote({ parentKey: 'PARENT01', html: '<div class="zotero-note"><p>新建</p></div>' })
+check('没有关联笔记时创建 note 子条目', created.ok && created.saved[0].key === 'NOTEKEY2' && created.saved[0].version === 4)
+const createdItem = state.writes.at(-1)[0]
+check('新建请求带 itemType=note、parentItem 与 HTML', createdItem.itemType === 'note' && createdItem.parentItem === 'PARENT01' && createdItem.note.includes('新建'))
+check('非法笔记 key 直接拒绝', (await api3.writeNote({ parentKey: 'PARENT01', noteKey: '../bad', version: 1, html: '' })).code === 'bad-request')
 
 await new Promise((resolve) => server.close(resolve))
 console.log(`\nZotero 本地写入 API：${checks}/${checks} 通过`)

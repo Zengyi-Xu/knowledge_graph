@@ -7,6 +7,8 @@ const { readZotero, resolveZoteroPdf, readZoteroMarkup } = require('./zoteroFs.c
 const zoteroLocalApi = require('./zoteroLocalApi.cjs')
 const { aiStatus, aiComplete } = require('./aiGateway.cjs')
 const attachmentFs = require('./attachmentFs.cjs')
+const { downloadPdf } = require('./pdfDownload.cjs')
+const { downloadPdfWithBrowser } = require('./pdfBrowserDownload.cjs')
 
 const APP_SCHEME = 'kg'
 const APP_HOST = 'desktop'
@@ -282,7 +284,7 @@ function registerZoteroHandlers() {
       throw new Error('Invalid zotero pdf request')
     }
     const extraKeys = Array.isArray(payload.zoteroKeys) ? payload.zoteroKeys.filter((k) => typeof k === 'string') : []
-    const pdfPath = resolveZoteroPdf(payload.dbPath, payload.zoteroKey, extraKeys)
+    const pdfPath = await resolveZoteroPdf(payload.dbPath, payload.zoteroKey, extraKeys)
     const error = await shell.openPath(pdfPath)
     if (error) throw new Error(`无法打开 PDF：${error}`)
     return { path: pdfPath }
@@ -293,7 +295,7 @@ function registerZoteroHandlers() {
       throw new Error('Invalid zotero pdf request')
     }
     const extraKeys = Array.isArray(payload.zoteroKeys) ? payload.zoteroKeys.filter((k) => typeof k === 'string') : []
-    return readPdfFile(resolveZoteroPdf(payload.dbPath, payload.zoteroKey, extraKeys))
+    return readPdfFile(await resolveZoteroPdf(payload.dbPath, payload.zoteroKey, extraKeys))
   })
 
   // 标注与子笔记：只读；PDF 附件路径由主进程按 key 解析，渲染端不能指定任意文件
@@ -308,8 +310,8 @@ function registerZoteroHandlers() {
     return readZoteroMarkup(payload.dbPath, payload.zoteroKey, extraKeys)
   })
 
-  // Zotero 10+ 本地写入：只增（把本软件画的高亮回写成 annotation 条目），绝不删改 Zotero 里的对象。
-  // 读取仍然走上面的只读 SQLite；这条通道只连 127.0.0.1:23119 的本地 API。
+  // Zotero 10+ 本地 API：新增高亮；条目笔记通过本地 API 读取、创建或带版本更新。
+  // SQLite 仍只读；这条通道只连 127.0.0.1:23119，不提供删除操作。
   ipcMain.handle('zotero:local-api', async (_event, payload) => {
     const request = payload && typeof payload === 'object' ? payload : {}
     if (request.action === 'status') return zoteroLocalApi.status()
@@ -328,6 +330,17 @@ function registerZoteroHandlers() {
       return zoteroLocalApi.write({
         attachmentKey: typeof request.attachmentKey === 'string' ? request.attachmentKey : '',
         annotations: clean,
+      })
+    }
+    if (request.action === 'read-notes') {
+      return zoteroLocalApi.readNotes({ parentKey: typeof request.parentKey === 'string' ? request.parentKey : '' })
+    }
+    if (request.action === 'write-note') {
+      return zoteroLocalApi.writeNote({
+        parentKey: typeof request.parentKey === 'string' ? request.parentKey : '',
+        noteKey: typeof request.noteKey === 'string' ? request.noteKey : '',
+        version: Number(request.version) || 0,
+        html: typeof request.html === 'string' ? request.html : '',
       })
     }
     throw new Error('Invalid zotero local api request')
@@ -383,6 +396,13 @@ function registerAiHandlers() {
  * 参数校验风格与 vault 通道一致：dir 必须是字符串，rel 由 attachmentFs 做路径白名单校验。
  */
 function registerAttachmentHandlers() {
+  ipcMain.handle('pdf:download', async (_event, payload) => {
+    const url = payload && typeof payload.url === 'string' ? payload.url : ''
+    try { return await downloadPdf(url) } catch {
+      return downloadPdfWithBrowser(url, { BrowserWindow })
+    }
+  })
+
   ipcMain.handle('attachments:list', async (_event, payload) => {
     if (!payload || typeof payload.dir !== 'string' || !payload.dir) {
       throw new Error('Invalid attachments list payload')

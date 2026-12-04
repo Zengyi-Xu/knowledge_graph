@@ -4,7 +4,7 @@
  * - 任务模板：构造 prompt → 调本机网关 → 校验 operations JSON → 逐条确认 → 交给调用方应用。
  * 模型只是提案者：校验失败整批拒绝并展示原因；解析不到目标的单条标记 ⚠ 不应用。
  *
- * 网关支持 Kimi（anthropic-messages）与 DeepSeek（OpenAI 兼容）两个提供方；
+ * 网关默认使用与 Kimi Code 相同的模型、OpenAI 兼容接口和登录凭据，也可手动切到 DeepSeek；
  * key 与端点都在本机进程里解析，界面只显示脱敏预览。
  */
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -100,10 +100,10 @@ const TASK_META = [
   { key: 'zotero', icon: RefreshCw, label: '同步 Zotero 分类', desc: '入口在文献页工具栏：读取本机 Zotero 库，为文献笔记同步分类' },
 ] as const
 
-const PROVIDERS: AiProviderId[] = ['deepseek', 'kimi']
+const PROVIDERS: AiProviderId[] = ['kimi', 'deepseek']
 const PROVIDER_HINT: Record<AiProviderId, string> = {
   deepseek: 'DeepSeek 官方接口（key 来自本机 ZCode / DSH 配置）',
-  kimi: 'Kimi Code 模型网关（key 来自本机 Kimi Code 配置）',
+  kimi: '与 Kimi Code 相同的模型、接口和登录凭据',
 }
 
 export function AiPanel({
@@ -119,7 +119,7 @@ export function AiPanel({
 }: Props) {
   const [phase, setPhase] = useState<Phase>({ name: 'menu' })
   const [direction, setDirection] = useState('')
-  const [provider, setProvider] = useState<AiProviderId>('deepseek')
+  const [provider, setProvider] = useState<AiProviderId>('kimi')
   const [model, setModel] = useState('')
   const [statuses, setStatuses] = useState<Partial<Record<AiProviderId, ProviderStatus>>>({})
   const [statusReady, setStatusReady] = useState(false)
@@ -198,7 +198,7 @@ export function AiPanel({
       const next = Object.fromEntries(entries) as Partial<Record<AiProviderId, ProviderStatus>>
       setStatuses(next)
       setStatusReady(true)
-      const preferred: AiProviderId = next.deepseek?.configured ? 'deepseek' : next.kimi?.configured ? 'kimi' : 'deepseek'
+      const preferred: AiProviderId = next.kimi?.configured ? 'kimi' : next.deepseek?.configured ? 'deepseek' : 'kimi'
       setProvider(preferred)
       const status = next[preferred]
       setModel(status?.configured ? (status.models?.[0] ?? status.model ?? '') : '')

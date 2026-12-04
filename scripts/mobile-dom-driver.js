@@ -403,13 +403,14 @@
         text: (el.innerText || '').replace(/\s+/g, ' ').trim(),
       }))
       report.rows = rows
-      const hostCaps = ['vaultDir', 'zoteroSqlite', 'localPdf', 'rtfClipboard', 'localAi']
+      const hostCaps = ['vaultDir', 'zoteroSqlite', 'localPdf', 'rtfClipboard']
       const expect = scenario === 'no-bridge' ? 'false' : 'true'
       const wrong = hostCaps.filter((id) => {
         const row = rows.find((r) => r.id === id)
         return !row || row.supported !== expect
       })
       check(scenario === 'no-bridge' ? '本机能力全部标记为已降级' : '有桥接时本机能力恢复为可用', wrong.length === 0, `异常=${wrong.join(',')}`)
+      check('环境能力不展示已撤下的本机 AI', !rows.some((row) => row.id === 'localAi'))
       if (scenario === 'no-bridge') {
         const thin = rows.filter((r) => r.supported === 'false' && !r.text.includes('替代'))
         check('每项降级都写明原因与替代做法', thin.length === 0, `${thin.length} 项缺说明`)
@@ -541,13 +542,25 @@
     })
 
     step('graph', async () => {
-      let canvas = null
-      for (let attempt = 0; attempt < 3 && !canvas; attempt += 1) {
+      let tierButton = null
+      for (let attempt = 0; attempt < 3 && !tierButton; attempt += 1) {
         if (isPhone) click(document.querySelector('[data-testid="mobile-tab-graph"]'))
         else clickTab('图谱')
-        canvas = await waitFor(() => document.querySelector('canvas, svg'), 6000)
+        tierButton = await waitFor(() => [...document.querySelectorAll('button')].find((el) => el.title === '只显示普通笔记（旧行为）'), 6000)
       }
+      const stage = tierButton?.closest('.relative')
+      const canvas = stage?.querySelector(':scope > svg')
       check('图谱视图已加载', Boolean(canvas), `canvas=${Boolean(canvas)}`)
+      if (canvas && stage) {
+        const liveFilters = [...stage.querySelectorAll('*')].filter((el) => getComputedStyle(el).backdropFilter !== 'none')
+        check('图谱浮层不对缩放画布做实时背景模糊', liveFilters.length === 0, liveFilters.map((el) => (el.textContent || '').trim().slice(0, 60)).join(' | '))
+        const rect = canvas.getBoundingClientRect()
+        const before = stage.textContent.match(/视野 (\d+)%/)?.[1]
+        canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2, bubbles: true, cancelable: true }))
+        await sleep(180)
+        const after = stage.textContent.match(/视野 (\d+)%/)?.[1]
+        check('滚轮缩放更新视野且保留浮层控件实例', before !== after && stage.contains(tierButton) && tierButton.isConnected, `before=${before} after=${after}`)
+      }
       const state = probe()
       LAYOUT(state)
     })

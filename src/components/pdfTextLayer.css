@@ -33,6 +33,18 @@
   user-select: text;
 }
 
+/* 原生选区的背景高度无法按 PDF 行高控制，文字与背景都交给阅读器的 SVG 预览。
+   两种伪元素必须分开写：Chromium 会把含 ::-moz-selection 的整条规则判为无效。 */
+.textLayer ::selection {
+  color: transparent;
+  background: transparent;
+}
+
+.textLayer ::-moz-selection {
+  color: transparent;
+  background: transparent;
+}
+
 .textLayer > :not(.markedContent) {
   --font-height: 0;
   --scale-x: 1;

@@ -12,6 +12,8 @@ import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 const Database = require('better-sqlite3')
 const { readZotero, resolveZoteroPdf, resolveAttachmentPath, readZoteroMarkup } = require('../electron/zoteroFs.cjs')
+const { createZoteroLocalApi } = require('../electron/zoteroLocalApi.cjs')
+const zoteroApiReader = require('../electron/zoteroApiReader.cjs')
 
 let checks = 0
 function check(name, ok, detail = '') {
@@ -118,7 +120,7 @@ const hash = (file) => createHash('sha256').update(fs.readFileSync(file)).digest
 const before = hash(dbPath)
 
 try {
-  const { collections, items } = readZotero(dbPath)
+  const { collections, items } = await readZotero(dbPath)
   check('附件 / 批注 / 笔记 / 已删除条目都不进入书目', items.length === 3 && items.every((i) => ['journalArticle', 'conferencePaper', 'webpage'].includes(i.itemType)), items.map((i) => `${i.zoteroKey}:${i.itemType}:${i.title}`).join(' | '))
   check('无题名条目被排除', !items.some((i) => i.zoteroKey === 'HHHH8888'))
   check('collections 是层级路径', collections.includes('光通信/调制器'))
@@ -136,27 +138,27 @@ try {
   check('绝对路径的 linked PDF 计入 available', items.find((i) => i.zoteroKey === 'BBBB2222').availablePdfCount === 1)
   check('读完后数据库字节不变（只读）', hash(dbPath) === before)
 
-  const resolved = resolveZoteroPdf(dbPath, 'AAAA1111')
+  const resolved = await resolveZoteroPdf(dbPath, 'AAAA1111')
   check('resolveZoteroPdf 按 storage/<附件 key>/<文件名> 解析', resolved === path.join(storage, 'STORED01', '论文.pdf') && fs.existsSync(resolved))
-  const linked = resolveZoteroPdf(dbPath, 'BBBB2222')
+  const linked = await resolveZoteroPdf(dbPath, 'BBBB2222')
   check('resolveZoteroPdf 支持绝对路径附件', linked === path.normalize(linkedPdf))
   let missingError = ''
   try {
-    resolveZoteroPdf(dbPath, 'HHHH8888')
+    await resolveZoteroPdf(dbPath, 'HHHH8888')
   } catch (error) {
     missingError = error.message
   }
   check('只有 PDF 记录、文件不在本机 → 中文错误', missingError.includes('没有可访问的本地 PDF'))
   let invalid = ''
   try {
-    resolveZoteroPdf(dbPath, '../etc/passwd')
+    await resolveZoteroPdf(dbPath, '../etc/passwd')
   } catch (error) {
     invalid = error.message
   }
   check('非法 key 被拒绝', invalid === '无效的 Zotero 条目 key')
   let unknown = ''
   try {
-    resolveZoteroPdf(dbPath, 'ZZZZ9999')
+    await resolveZoteroPdf(dbPath, 'ZZZZ9999')
   } catch (error) {
     unknown = error.message
   }
@@ -233,6 +235,149 @@ try {
   }
   check('不存在的条目 → 中文错误而不是空结果', markupUnknown === 'Zotero 中找不到这篇文献')
   check('读标注后数据库字节不变（只读）', hash(dbPath) === before)
+
+  const collectionKeys = { 光通信: 'COLKEY01', '光通信/调制器': 'COLKEY02' }
+  const apiItems = items.map((item) => ({
+    key: item.zoteroKey,
+    data: {
+      key: item.zoteroKey, itemType: item.itemType, title: item.title, DOI: item.doi,
+      date: item.year ? String(item.year) : '', publicationTitle: item.venue,
+      proceedingsTitle: item.venue, websiteTitle: item.venue,
+      creators: item.authors.map((author) => {
+        const [lastName, firstName] = author.split(', ')
+        return { lastName, firstName: firstName || '' }
+      }),
+      collections: item.collectionPaths.map((collection) => collectionKeys[collection]).filter(Boolean),
+    },
+  }))
+  apiItems.push(
+    { key: 'DDDD4444', data: { key: 'DDDD4444', itemType: 'attachment', title: '附件' } },
+    { key: 'EEEE5555', data: { key: 'EEEE5555', itemType: 'annotation', title: '标注' } },
+    { key: 'FFFF6666', data: { key: 'FFFF6666', itemType: 'note', title: '笔记' } },
+    { key: 'HHHH8888', data: { key: 'HHHH8888', itemType: 'journalArticle', title: '' } },
+  )
+  const apiAttachment = (attachment) => ({
+    key: attachment.key,
+    data: {
+      key: attachment.key, itemType: 'attachment', parentItem: attachment.parentKey,
+      contentType: 'application/pdf', dateAdded: '2025-02-10T11:28:35Z',
+      ...(attachment.path === linkedPdf
+        ? { linkMode: 'linked_file', path: attachment.path }
+        : { linkMode: 'imported_url', filename: path.basename(attachment.path) }),
+    },
+  })
+  const apiAttachments = markup.attachments.map(apiAttachment)
+  apiAttachments.push(apiAttachment({ key: 'LINKED03', parentKey: 'BBBB2222', path: linkedPdf }))
+  apiItems.push(...apiAttachments)
+  const apiCollections = [
+    { key: 'COLKEY01', data: { key: 'COLKEY01', name: '光通信', parentCollection: false } },
+    { key: 'COLKEY02', data: { key: 'COLKEY02', name: '调制器', parentCollection: 'COLKEY01' } },
+  ]
+  const apiNote = (note) => ({
+    key: note.key,
+    data: {
+      key: note.key, itemType: 'note', parentItem: note.parentKey, note: note.html,
+      dateAdded: note.dateAdded, dateModified: note.dateModified, version: 7,
+    },
+  })
+  const apiAnnotation = (annotation) => ({
+    key: annotation.key,
+    data: {
+      key: annotation.key, itemType: 'annotation', parentItem: annotation.attachmentKey,
+      annotationType: annotation.type, annotationText: annotation.text, annotationComment: annotation.comment,
+      annotationColor: annotation.color, annotationPageLabel: annotation.pageLabel,
+      annotationPosition: annotation.key === 'ANNOTA05' ? '{oops' : JSON.stringify({ pageIndex: annotation.pageIndex, rects: annotation.rects }),
+      dateAdded: annotation.dateAdded, dateModified: annotation.dateModified,
+    },
+  })
+  const apiChildren = new Map([
+    ['AAAA1111', [...markup.attachments.map(apiAttachment), ...markup.notes.filter((note) => note.parentKey === 'AAAA1111').map(apiNote)]],
+    ['BBBB2222', []],
+    ...markup.attachments.map((attachment) => [attachment.key,
+      markup.notes.filter((note) => note.parentKey === attachment.key).map(apiNote),
+    ]),
+  ])
+  const apiAnnotations = markup.annotations.map(apiAnnotation)
+  const parentKeys = new Set(['AAAA1111', 'BBBB2222', 'CCCC3333'])
+  const readUrls = []
+  const fakeFetch = async (input, init) => {
+    if ((init?.method || 'GET') !== 'GET') throw new Error('只读测试不允许写请求')
+    const url = new URL(String(input))
+    readUrls.push(url.pathname + url.search)
+    const route = url.pathname.replace(/^\/api\//, '')
+    const send = (body, total) => new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json', ...(total === undefined ? {} : { 'Total-Results': String(total) }) },
+    })
+    const page = (rows) => {
+      const start = Number(url.searchParams.get('start')) || 0
+      const limit = Number(url.searchParams.get('limit')) || 100
+      return send(rows.slice(start, start + limit), rows.length)
+    }
+    if (route === 'users/0/items' && url.searchParams.get('itemType') === 'annotation') return page(apiAnnotations)
+    if (route === 'users/0/items') return page(apiItems)
+    if (route === 'users/0/collections') return page(apiCollections)
+    const children = route.match(/^users\/0\/items\/([A-Z0-9]{8})\/children$/)
+    if (children) return page(apiChildren.get(children[1]) || [])
+    const parent = route.match(/^users\/0\/items\/([A-Z0-9]{8})$/)
+    if (parent && parentKeys.has(parent[1])) return send({ key: parent[1], data: { key: parent[1], itemType: 'journalArticle' } })
+    return new Response('{}', { status: 404, headers: { 'Content-Type': 'application/json' } })
+  }
+  const liveApi = createZoteroLocalApi({ baseUrl: 'http://local.test/api/', fetch: fakeFetch })
+  const live = await zoteroApiReader.readLibrary(dbPath, liveApi, resolveAttachmentPath)
+  assert.deepEqual(live, { collections, items })
+  check('本机 API 全库字段、分类、排除规则与 PDF 计数和 SQLite 一致', true)
+  check('imported_url 附件没有 path 时用 filename 解析本机文件', live.items.find((item) => item.zoteroKey === 'AAAA1111').availablePdfCount === 1)
+  const liveMarkup = await zoteroApiReader.readMarkup(dbPath, 'AAAA1111', [], liveApi, resolveAttachmentPath)
+  const withoutVersions = (bundle) => ({ ...bundle, notes: bundle.notes.map(({ version, ...note }) => note) })
+  assert.deepEqual(withoutVersions(liveMarkup), markup)
+  check('本机 API 标注、附件归属、跳过计数与子笔记和 SQLite 一致', true)
+  check('本机 API 子笔记保留对象版本供双向同步使用', liveMarkup.notes.every((note) => note.version === 7))
+  const liveMerged = await zoteroApiReader.readMarkup(dbPath, 'BBBB2222', ['AAAA1111'], liveApi, resolveAttachmentPath)
+  check('本机 API 归并 key 仍取父条目并集且不重复', liveMerged.parentKeys.length === 2 && liveMerged.parentKeys.includes('AAAA1111') && liveMerged.parentKeys.includes('BBBB2222'))
+  check('本机 API 只按指定书目 key 定位 PDF，无需读取全库', await zoteroApiReader.resolvePdf(dbPath, 'CCCC3333', ['AAAA1111'], liveApi, resolveAttachmentPath) === resolved)
+
+  const originalFetch = globalThis.fetch
+  const locking = new Database(dbPath)
+  locking.exec('BEGIN EXCLUSIVE')
+  try {
+    globalThis.fetch = fakeFetch
+    const beforeFallback = readUrls.length
+    const fallback = await readZotero(dbPath)
+    assert.deepEqual(fallback, live)
+    check('真实 SQLite 独占锁下全库同步自动切换到本机只读 API', readUrls.length > beforeFallback)
+    const fallbackMarkup = await readZoteroMarkup(dbPath, 'AAAA1111')
+    assert.deepEqual(fallbackMarkup, liveMarkup)
+    check('真实 SQLite 独占锁下单篇标注也自动切换到本机只读 API', true)
+    check('真实 SQLite 独占锁下 PDF 定位自动切换到本机只读 API', await resolveZoteroPdf(dbPath, 'CCCC3333', ['AAAA1111']) === resolved)
+    const { createLocalServer } = await import('./local-web.mjs')
+    const local = await createLocalServer({ port: 0, zoteroDb: dbPath })
+    try {
+      const libraryResponse = await originalFetch(local.origin + '/api/local', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-KG-Token': local.token },
+        body: JSON.stringify({ method: 'zotero:read', payload: { dbPath } }),
+      })
+      const libraryPayload = await libraryResponse.json()
+      assert.deepEqual(libraryPayload.result, fallback)
+      check('锁库时本地网页端书目同步入口返回完整只读 API 数据', libraryResponse.status === 200)
+      const response = await originalFetch(local.origin + '/api/local', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-KG-Token': local.token },
+        body: JSON.stringify({ method: 'zotero:read-pdf', payload: { zoteroKey: 'AAAA1111' } }),
+      })
+      const payload = await response.json()
+      check('锁库时本地网页端等待 PDF 回退并返回正确文件字节', response.status === 200 && Buffer.from(payload.result?.data || '', 'base64').equals(fs.readFileSync(resolved)))
+    } finally {
+      await local.close()
+    }
+    check('锁库回退全程只有 GET，不修改 Zotero', readUrls.every((url) => url.startsWith('/api/users/0/')))
+  } finally {
+    globalThis.fetch = originalFetch
+    locking.exec('ROLLBACK')
+    locking.close()
+  }
+  check('两种只读通道结束后数据库字节仍不变', hash(dbPath) === before)
 
   console.log(`\nzoteroFs 只读读取：${checks}/${checks} 通过`)} finally {
   await fsp.rm(base, { recursive: true, force: true })

@@ -51,6 +51,11 @@ export function outlineOf(content: string): OutlineEntry[] {
   return entries
 }
 
+/** 双链正文可以带显示别名或目标小节，但笔记标题只取第一段。 */
+export function wikiTarget(raw: string): string {
+  return raw.split('|')[0].split('#')[0].trim()
+}
+
 /** 正文里的双链目标（去别名、去 #小节，保持原拼写） */
 export function linksIn(content: string): { title: string; index: number }[] {
   const links: { title: string; index: number }[] = []
@@ -58,7 +63,7 @@ export function linksIn(content: string): { title: string; index: number }[] {
     const re = /\[\[([^[\]]+)\]\]/g
     let match: RegExpExecArray | null
     while ((match = re.exec(line)) !== null) {
-      const title = match[1].split('|')[0].split('#')[0].trim()
+      const title = wikiTarget(match[1])
       if (title) links.push({ title, index: offset + match.index })
     }
   })

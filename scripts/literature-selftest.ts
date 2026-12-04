@@ -7,6 +7,8 @@
 import assert from 'node:assert/strict'
 import type { Note } from '@/types/note'
 import { makeCitekey } from '@/lib/citekey'
+import { downloadOpenAccessPdf, openAccessPdfUrls } from '@/lib/openAccessPdf'
+import { downloadLiteraturePdfs } from '@/lib/literaturePdfDownload'
 import { appendPdfReference, pdfReferenceIdFromHref, referencedAnnotationIds } from '@/lib/pdfReference'
 import {
   buildBibtex,
@@ -273,6 +275,126 @@ async function main() {
     } finally {
       restore()
     }
+  })
+
+  console.log('\nF2. PDF 地址发现与下载（打桩出版方 / OpenAlex / 全文站点）')
+  await check('arXiv 直接生成 PDF 地址，不额外查询 OpenAlex', async () => {
+    const urls = await openAccessPdfUrls({ title: 'Paper', doi: '', venue: 'arXiv:2401.12345' }, async () => {
+      throw new Error('不应请求网络')
+    })
+    assert.deepEqual(urls, ['https://arxiv.org/pdf/2401.12345'])
+  })
+  await check('OpenAlex 合并最佳与备选 OA 地址并去重', async () => {
+    const urls = await openAccessPdfUrls({ title: 'Paper', doi: '10.1234/test', venue: '' }, async () => new Response(JSON.stringify({
+      best_oa_location: { is_oa: true, pdf_url: 'https://repo.example/best.pdf' },
+      locations: [
+        { is_oa: true, pdf_url: 'https://repo.example/best.pdf' },
+        { is_oa: true, pdf_url: 'https://mirror.example/paper.pdf' },
+        { is_oa: false, pdf_url: 'https://publisher.example/paywalled.pdf' },
+      ],
+    })))
+    assert.deepEqual(urls, ['https://repo.example/best.pdf', 'https://mirror.example/paper.pdf'])
+  })
+  await check('桌面端优先从 DOI 出版方页面下载，成功后不查询 OpenAlex', async () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+    const seen: string[] = []
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { knowledgeGraphDesktop: { downloadPdf: async (url: string) => {
+        seen.push(url)
+        return { data: new TextEncoder().encode('%PDF-1.7\npublisher'), name: 'paper.pdf', url: 'https://publisher.example/paper.pdf' }
+      } } },
+    })
+    try {
+      const pdf = await downloadOpenAccessPdf({ title: 'Paper', doi: '10.1234/test', venue: '' }, async () => {
+        throw new Error('不应查询 OpenAlex')
+      })
+      assert.deepEqual(seen, ['https://doi.org/10.1234/test'])
+      assert.equal(pdf?.sourceUrl, 'https://publisher.example/paper.pdf')
+    } finally {
+      if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow)
+      else Reflect.deleteProperty(globalThis, 'window')
+    }
+  })
+  await check('首个镜像返回 HTML 时尝试下一个，最终只接受 PDF 文件头', async () => {
+    const pdf = await downloadOpenAccessPdf({ title: 'Paper', doi: '10.1234/test', venue: '' }, async (input) => {
+      const url = String(input)
+      if (url.includes('api.openalex.org')) return new Response(JSON.stringify({
+        best_oa_location: { pdf_url: 'https://repo.example/login' },
+        locations: [{ is_oa: true, pdf_url: 'https://mirror.example/paper.pdf' }],
+      }))
+      if (url.includes('login')) return new Response('<html>login</html>')
+      return new Response(new TextEncoder().encode('%PDF-1.7\nfixture'))
+    })
+    assert.equal(new TextDecoder().decode(pdf?.data), '%PDF-1.7\nfixture')
+    assert.equal(pdf?.sourceUrl, 'https://mirror.example/paper.pdf')
+  })
+  await check('没有 DOI 或 OA 地址时返回空，不制造附件', async () => {
+    assert.equal(await downloadOpenAccessPdf({ title: 'Paper', doi: '', venue: '' }), null)
+    const result = await downloadOpenAccessPdf({ title: 'Paper', doi: '10.1234/none', venue: '' }, async () => new Response('{}'))
+    assert.equal(result, null)
+  })
+
+  await check('无 DOI 时按标题检索 OpenAlex：拒绝近似题名与年份不符，只取精确匹配', async () => {
+    let requested = ''
+    const urls = await openAccessPdfUrls({ title: 'Attention Is All You Need', doi: '', venue: '', year: 2017 }, async (input) => {
+      requested = String(input)
+      return new Response(JSON.stringify({ results: [
+        { display_name: 'Attention Is All You Need: A Review', publication_year: 2017, best_oa_location: { pdf_url: 'https://wrong.example/review.pdf' } },
+        { display_name: 'Attention Is All You Need', publication_year: 2016, best_oa_location: { pdf_url: 'https://wrong.example/year.pdf' } },
+        { display_name: 'Attention is all you need!', publication_year: 2017, best_oa_location: { pdf_url: 'https://repo.example/attention.pdf' } },
+      ] }))
+    })
+    assert.ok(requested.includes('api.openalex.org/works?search=Attention%20Is%20All%20You%20Need'))
+    assert.deepEqual(urls, ['https://repo.example/attention.pdf'])
+  })
+
+  await check('批量下载：去重、跳过已有 PDF，单篇下载/保存失败不中断且计数准确', async () => {
+    const note = (id: string, partial: Partial<Note['literature']> = {}, title = id) => ({
+      ...litNote(partial), id, title,
+    })
+    const ok = note('ok')
+    const existing = note('existing', { localPdf: 'D:/pdfs/existing.pdf' })
+    const attachment = note('attachment', { attachments: ['already'] })
+    const zotero = note('zotero', { zoteroAvailablePdfCount: 1 })
+    const empty = note('empty', { doi: '', venue: '' }, ' ')
+    const missing = note('missing')
+    const failure = note('failure')
+    const saveFailure = note('save-failure')
+    const downloaded: string[] = []
+    const saved: string[] = []
+    const progress: [number, number][] = []
+    let active = 0
+    let maxActive = 0
+    const report = await downloadLiteraturePdfs([ok, existing, attachment, zotero, empty, missing, failure, saveFailure, ok], {
+      download: async (item) => {
+        downloaded.push(item.id)
+        active++
+        maxActive = Math.max(maxActive, active)
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        active--
+        if (item.id === 'failure') throw new Error('模拟网络失败')
+        if (item.id === 'missing') return null
+        return { data: new TextEncoder().encode('%PDF-fixture'), name: `${item.id}.pdf`, sourceUrl: `https://example.com/${item.id}.pdf` }
+      },
+      save: async (item) => {
+        if (item.id === 'save-failure') throw new Error('模拟写盘失败')
+        saved.push(item.id)
+      },
+      onProgress: (completed, total) => progress.push([completed, total]),
+    })
+    assert.equal(report.selected, 8)
+    assert.equal(report.attempted, 4)
+    assert.equal(report.downloaded, 1)
+    assert.equal(report.alreadyAvailable, 3)
+    assert.equal(report.noSource, 1)
+    assert.equal(report.notFound, 1)
+    assert.equal(report.failed, 2)
+    assert.deepEqual(saved, ['ok'])
+    assert.deepEqual(new Set(downloaded), new Set(['ok', 'missing', 'failure', 'save-failure']))
+    assert.ok(maxActive > 1 && maxActive <= 3, `实际最大并发 ${maxActive}`)
+    assert.deepEqual(progress.at(-1), [4, 4])
+    assert.equal(report.items.find((item) => item.noteId === 'save-failure')?.error, '模拟写盘失败')
   })
 
   console.log('\nG. citekey 与导入联用（撞名自动追加）')

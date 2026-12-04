@@ -10,7 +10,7 @@
  *   DoiImportDialog / BibImportDialog / ZoteroSyncDialog
  *
  * 单击标题或用「操作」菜单打开笔记；点 PDF 徽标直接进全屏阅读（按钮即入口，无延迟）。
- * 纯网络 + 剪贴板能力，浏览器版与桌面版均可用。
+ * 复选框跨筛选保留，工具栏为全部勾选项批量下载 PDF；附件保存不可用时由调用方明确降级。
  */
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { toast } from 'sonner'
@@ -20,7 +20,6 @@ import { litToCSL, type CitationStyleId, type ImportedLit } from '@/lib/literatu
 import { writeBibliographyClipboard } from '@/lib/rtfField'
 import { capability } from '@/lib/capabilities'
 import { toastDegraded } from '@/lib/degrade'
-import type { ZoteroSyncUpdate } from '@/lib/zoteroSync'
 import { BibImportDialog } from './literature/BibImportDialog'
 import { DoiImportDialog } from './literature/DoiImportDialog'
 import { LiteratureTable } from './literature/LiteratureTable'
@@ -36,9 +35,11 @@ interface Props {
   onOpenNote: (id: string) => void
   onReadPdf: (id: string) => void
   /** 批量创建文献笔记（citekey 撞名由调用方处理） */
-  onImport: (items: ImportedLit[]) => void
-  /** 应用 Zotero 同步计划：合并 collections 与新增标签（调用方负责写库） */
-  onApplySync: (updates: ZoteroSyncUpdate[]) => void
+  onImport: (items: ImportedLit[]) => void | Promise<void>
+  /** 应用 Zotero 同步计划：更新已有笔记、新建缺失文献并可选下载可访问 PDF */
+  onApplySync: (plan: import('@/lib/zoteroImport').ZoteroImportPlan, downloadPdfs: boolean) => void | Promise<void>
+  /** 为用户勾选的文献补齐可访问 PDF，并保存为各自的应用内附件 */
+  onDownloadPdfs: (notes: Note[]) => void | Promise<void>
 }
 
 /** 本机 Zotero 数据库位置；本地网页端由启动参数 --zotero-db 固定 */
@@ -46,13 +47,14 @@ export const ZOTERO_DB_KEY = 'zotero-db-v1'
 /** 「标签」列默认隐藏（表格更窄，PDF 与标题始终可见），偏好记在本地 */
 const SHOW_TAGS_KEY = 'lit-show-tags-v1'
 
-/** 首选项：上次选过的库 > 运行环境给的默认值（Electron preload / 本地网页服务端） */
+/** 本地网页端只认服务端授权值；桌面版才使用浏览器保存的上次选择。 */
 function initialZoteroDb(): string {
   const desktop = typeof window !== 'undefined' ? window.knowledgeGraphDesktop : undefined
+  if (desktop?.isLocalWeb) return desktop.defaultZoteroDb || ''
   return readSetting(ZOTERO_DB_KEY) || desktop?.defaultZoteroDb || ''
 }
 
-export function LiteratureView({ notes, activeId, onOpenNote, onReadPdf, onImport, onApplySync }: Props) {
+export function LiteratureView({ notes, activeId, onOpenNote, onReadPdf, onImport, onApplySync, onDownloadPdfs }: Props) {
   const ctl = useLiteratureQuery(notes)
   // 缺 PDF 的文献问一次本机服务「按标题能不能在授权目录里找到」：结果在模块级 store 里，
   // 这里订阅它的版本号，只是为了让表格在匹配到达后重新渲染（不引入 Provider）。
@@ -66,6 +68,16 @@ export function LiteratureView({ notes, activeId, onOpenNote, onReadPdf, onImpor
   const [zoteroDb, setZoteroDb] = useState(initialZoteroDb)
   const [styleId, setStyleId] = useState<CitationStyleId>('gb')
   const [showTags, setShowTags] = useState(() => readSetting(SHOW_TAGS_KEY) === '1')
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [downloading, setDownloading] = useState(false)
+
+  useEffect(() => {
+    const validIds = new Set(notes.map((note) => note.id))
+    setSelectedIds((previous) => {
+      const next = new Set([...previous].filter((id) => validIds.has(id)))
+      return next.size === previous.size ? previous : next
+    })
+  }, [notes])
 
   useEffect(() => {
     writeSetting(ZOTERO_DB_KEY, zoteroDb)
@@ -129,6 +141,40 @@ export function LiteratureView({ notes, activeId, onOpenNote, onReadPdf, onImpor
     }
   }
 
+  const filteredSelectedCount = ctl.rows.reduce((count, note) => count + (selectedIds.has(note.id) ? 1 : 0), 0)
+  const toggleSelected = (id: string) => {
+    setSelectedIds((previous) => {
+      const next = new Set(previous)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+  const toggleFiltered = () => {
+    const remove = ctl.rows.length > 0 && filteredSelectedCount === ctl.rows.length
+    setSelectedIds((previous) => {
+      const next = new Set(previous)
+      for (const note of ctl.rows) {
+        if (remove) next.delete(note.id)
+        else next.add(note.id)
+      }
+      return next
+    })
+  }
+  const downloadSelected = async () => {
+    if (downloading) return
+    const selected = ctl.literature.filter((note) => selectedIds.has(note.id))
+    if (!selected.length) return
+    setDownloading(true)
+    try {
+      await onDownloadPdfs(selected)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '批量下载文献失败')
+    } finally {
+      setDownloading(false)
+    }
+  }
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 p-3">
       <LiteratureToolbar
@@ -148,6 +194,10 @@ export function LiteratureView({ notes, activeId, onOpenNote, onReadPdf, onImpor
           }
           setZoteroOpen(true)
         }}
+        selectedCount={selectedIds.size}
+        downloading={downloading}
+        onDownloadSelected={() => void downloadSelected()}
+        onClearSelection={() => setSelectedIds(new Set())}
       />
       <LiteratureTable
         page={ctl.page}
@@ -164,6 +214,7 @@ export function LiteratureView({ notes, activeId, onOpenNote, onReadPdf, onImpor
           onOpenInZotero: (n) => void openInZotero(n),
           styleId,
         }}
+        selection={{ selectedIds, filteredSelectedCount, onToggle: toggleSelected, onToggleFiltered: toggleFiltered }}
       />
 
       <DoiImportDialog open={doiOpen} onClose={() => setDoiOpen(false)} onImport={onImport} />
@@ -174,8 +225,8 @@ export function LiteratureView({ notes, activeId, onOpenNote, onReadPdf, onImpor
         dbPath={zoteroDb}
         onDbPathChange={setZoteroDb}
         onClose={() => setZoteroOpen(false)}
-        onApply={(updates) => {
-          onApplySync(updates)
+        onApply={async (plan, downloadPdfs) => {
+          await onApplySync(plan, downloadPdfs)
           setZoteroOpen(false)
         }}
       />

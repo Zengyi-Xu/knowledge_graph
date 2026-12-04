@@ -53,6 +53,17 @@ def inspect_page() -> None:
         result = json.loads(result) if isinstance(result, str) else {}
         if result.get("root", 0) > 0 and result.get("localBridge"):
             print(f"Qt 页面标题：{result.get('title', '')}", flush=True)
+            assert window.service_status(window.origin, window.runtime_fingerprint) == "current"
+            assert window.service_status(window.origin, "stale-test") == "stale"
+            errors = []
+            window._show_error = errors.append
+            fingerprint = window.runtime_fingerprint
+            child = window.child
+            window.runtime_fingerprint = "stale-test"
+            window.start_service()
+            window.runtime_fingerprint = fingerprint
+            assert errors and "旧版本" in errors[0] and window.child is child
+            print("✓ Qt 启动器拒绝复用旧后端，不自动结束进程", flush=True)
             finish(0, "✓ Qt WebEngine 已渲染 React DOM，local bridge 可用")
             return
         module.QTimer.singleShot(250, inspect_page)

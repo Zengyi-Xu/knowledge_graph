@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import http from 'node:http'
 import { createRequire } from 'node:module'
-import { createLocalServer, openerCommand } from './local-web.mjs'
+import { createLocalServer, localRuntimeFingerprint, openerCommand } from './local-web.mjs'
 
 const require = createRequire(import.meta.url)
 const Database = require('better-sqlite3')
@@ -101,6 +101,8 @@ async function makeZoteroFixture(zoteroDir) {
 try {
   const html = await fetch(local.origin).then((r) => r.text())
   check('本地页面在 React 之前装载文件桥接', html.includes('/local-bridge.js') && html.includes('__KG_LOCAL_CONFIG__'))
+  const health = await fetch(local.origin + '/api/health').then((r) => r.json())
+  check('健康检查报告当前后端内容指纹', health.backendFingerprint === localRuntimeFingerprint(path.resolve('.')))
   check('错误令牌不能访问文件', (await request('vault:list', { dir: vault }, { 'X-KG-Token': 'invalid' })).status === 403)
   check('其他网页来源不能访问文件', (await request('vault:list', { dir: vault }, { Origin: 'https://example.com' })).status === 403)
   const wrongHost = await new Promise((resolve, reject) => {
@@ -254,6 +256,10 @@ try {
     check('网页端转发 Zotero 本地写入探测', localApi.status === 200 && localApi.body.result.action === 'status' && typeof localApi.body.result.available === 'boolean')
     const badWrite = await call2('zotero:local-api', { action: 'write', attachmentKey: '', annotations: [] })
     check('空白附件 key 直接拒绝（不冒充成功）', badWrite.status === 200 && badWrite.body.result.code === 'bad-request')
+    const badReadNotes = await call2('zotero:local-api', { action: 'read-notes', parentKey: '' })
+    check('网页端转发条目笔记读取并校验父 key', badReadNotes.status === 200 && badReadNotes.body.result.code === 'bad-request')
+    const badWriteNote = await call2('zotero:local-api', { action: 'write-note', parentKey: 'PARENT01', noteKey: 'NOTEKEY1', version: 0, html: '<p>x</p>' })
+    check('网页端转发笔记更新并强制对象版本', badWriteNote.status === 200 && badWriteNote.body.result.code === 'bad-request')
     check('未知 action 返回可读错误', (await call2('zotero:local-api', { action: 'delete-everything' })).status === 400)
   } finally { await local2.close() }
 

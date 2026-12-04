@@ -6,7 +6,7 @@
  * 数据属性（data-capability / data-supported）是给响应式验证脚本断言的，
  * 不参与业务逻辑。
  */
-import { AlertTriangle, CheckCircle2, CloudOff, MonitorSmartphone } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, MonitorSmartphone } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -17,7 +17,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { capabilitySummary, splitCapabilities, type CapabilityState, type CapabilityReport } from '@/lib/capabilities'
+import type { CapabilityState, CapabilityReport } from '@/lib/capabilities'
+
+function visibleCapabilities(report: CapabilityReport) {
+  return Object.values(report).filter((state) => state.id !== 'localAi')
+}
 
 interface DialogProps {
   open: boolean
@@ -26,7 +30,7 @@ interface DialogProps {
 }
 
 function Row({ state }: { state: CapabilityState }) {
-  const Icon = state.supported ? CheckCircle2 : state.id === 'localAi' ? CloudOff : AlertTriangle
+  const Icon = state.supported ? CheckCircle2 : AlertTriangle
   return (
     <li
       data-capability={state.id}
@@ -57,7 +61,9 @@ function Row({ state }: { state: CapabilityState }) {
 }
 
 export function CapabilityDialog({ open, onClose, report }: DialogProps) {
-  const { available, degraded } = splitCapabilities(report)
+  const states = visibleCapabilities(report)
+  const available = states.filter((state) => state.supported)
+  const degraded = states.filter((state) => !state.supported)
   return (
     <Dialog open={open} onOpenChange={(value) => !value && onClose()}>
       <DialogContent
@@ -69,7 +75,7 @@ export function CapabilityDialog({ open, onClose, report }: DialogProps) {
             <MonitorSmartphone className="h-4 w-4 text-primary" /> 环境能力
           </DialogTitle>
           <DialogDescription>
-            {capabilitySummary(report)}。判定只看客观信号（桥接接口、安全上下文、是否本机打开、显示模式、指针类型），
+            判定只看客观信号（桥接接口、安全上下文、是否本机打开、显示模式、指针类型），
             不使用 User-Agent。标为「已降级」的功能不会执行，也不会提示成功。
           </DialogDescription>
         </DialogHeader>
@@ -106,14 +112,13 @@ export function CapabilityDialog({ open, onClose, report }: DialogProps) {
 
 /** 顶栏用的环境徽标：点开能力面板 */
 export function CapabilityBadge({ report, onClick, className = '' }: { report: CapabilityReport; onClick: () => void; className?: string }) {
-  const { degraded } = splitCapabilities(report)
-  const hostDegraded = degraded.filter((c) => c.scope === 'host').length
+  const hostDegraded = visibleCapabilities(report).filter((state) => !state.supported && state.scope === 'host').length
   return (
     <button
       type="button"
       data-testid="capability-badge"
       onClick={onClick}
-      title={`${capabilitySummary(report)} · 点开查看明细`}
+      title="查看当前环境可用的功能"
       className={`flex min-h-11 shrink-0 items-center gap-1 rounded bg-muted px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent md:min-h-8 md:px-1.5 ${className}`}
     >
       <MonitorSmartphone className="h-3 w-3" aria-hidden="true" />

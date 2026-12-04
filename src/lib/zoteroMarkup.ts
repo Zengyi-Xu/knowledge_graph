@@ -11,6 +11,7 @@
  */
 import type { PdfAnnotation } from '@/lib/attachments'
 import type { PdfSource } from '@/lib/pdfSource'
+import type { ZoteroNoteSyncState } from '@/lib/zoteroNoteSync'
 
 export type ZoteroAnnotationType = 'highlight' | 'underline' | 'note' | 'image' | 'ink' | 'text' | 'unknown'
 
@@ -54,6 +55,8 @@ export interface ZoteroNoteRecord {
   html: string
   dateAdded: string
   dateModified: string
+  /** 本地 API 返回的对象版本；更新笔记时用于乐观锁 */
+  version?: number
 }
 
 export interface ZoteroMarkupSkipped {
@@ -108,7 +111,7 @@ export function zoteroAnnotationDrawable(record: ZoteroAnnotationRecord): boolea
 
 /**
  * Zotero 记录 → 阅读器用的 PdfAnnotation。
- * 首版只用文本锚定（anchor.exact），prefix/suffix 留空；颜色、批注、时间都跟 Zotero 走。
+ * 文本锚定优先；原始 PDF 坐标用于文本失配时的绘制兜底。颜色、批注、时间都跟 Zotero 走。
  */
 export function mapZoteroAnnotation(record: ZoteroAnnotationRecord): PdfAnnotation | null {
   if (!zoteroAnnotationDrawable(record)) return null
@@ -122,6 +125,13 @@ export function mapZoteroAnnotation(record: ZoteroAnnotationRecord): PdfAnnotati
     anchor: { exact: record.text, prefix: '', suffix: '' },
     comment: record.comment,
     createdAt: Number.isFinite(created) ? created : 0,
+    position: {
+      pageIndex: page - 1,
+      rects: record.rects
+        .filter((rect) => rect.length === 4 && rect.every(Number.isFinite))
+        .map(([x1, y1, x2, y2]) => [x1, y1, x2, y2] as [number, number, number, number]),
+    },
+    pageLabel: record.pageLabel,
     origin: {
       provider: 'zotero',
       key: record.key,
@@ -132,6 +142,30 @@ export function mapZoteroAnnotation(record: ZoteroAnnotationRecord): PdfAnnotati
       readOnly: true,
     },
   }
+}
+
+/** Zotero 的左下原点 PDF 矩形 → 当前 pdf.js 视口的左上原点 CSS 矩形。 */
+export function pdfRectsToViewport(
+  rects: [number, number, number, number][],
+  viewport: { convertToViewportPoint: (x: number, y: number) => number[] },
+): { left: number; top: number; width: number; height: number }[] {
+  const out: { left: number; top: number; width: number; height: number }[] = []
+  for (const [x1, y1, x2, y2] of rects) {
+    const corners = [
+      viewport.convertToViewportPoint(x1, y1),
+      viewport.convertToViewportPoint(x2, y1),
+      viewport.convertToViewportPoint(x1, y2),
+      viewport.convertToViewportPoint(x2, y2),
+    ]
+    const xs = corners.map((corner) => corner[0])
+    const ys = corners.map((corner) => corner[1])
+    const left = Math.min(...xs)
+    const top = Math.min(...ys)
+    const width = Math.max(...xs) - left
+    const height = Math.max(...ys) - top
+    if ([left, top, width, height].every(Number.isFinite) && width > 0 && height > 0) out.push({ left, top, width, height })
+  }
+  return out
 }
 
 /**
@@ -279,6 +313,7 @@ export interface ZoteroMarkupPlan {
     notes: ZoteroNoteRecord[]
     skipped: ZoteroMarkupSkipped
     syncedAt: number
+    noteSync?: ZoteroNoteSyncState
   }
   stats: ZoteroMarkupStats
 }
@@ -294,6 +329,7 @@ export function planZoteroMarkupSync(input: {
   noteId: string
   bundle: ZoteroMarkupBundle
   now?: number
+  previous?: { noteSync?: ZoteroNoteSyncState }
 }): ZoteroMarkupPlan {
   const { noteId, bundle, now = Date.now() } = input
   const annotations = dedupeByKey(bundle.annotations)
@@ -316,6 +352,7 @@ export function planZoteroMarkupSync(input: {
     notes,
     skipped,
     syncedAt: now,
+    noteSync: input.previous?.noteSync,
   }
   return { file, stats: zoteroMarkupStats(file) }
 }

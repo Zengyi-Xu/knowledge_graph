@@ -1206,7 +1206,7 @@ export function GraphView({
     <div className="relative h-full w-full overflow-hidden rounded-lg border bg-card">
       {/* 文献显示档位 + 熔断提示 */}
       <div className="pointer-events-none absolute left-3 top-3 z-10 flex flex-col items-start gap-2">
-        <div className="pointer-events-auto flex items-center gap-0.5 rounded-lg border bg-background/95 p-1 text-xs shadow backdrop-blur">
+        <div className="pointer-events-auto flex items-center gap-0.5 rounded-lg border bg-background/95 p-1 text-xs shadow">
           {TIER_OPTIONS.map((t) => (
             <button
               key={t.id}
@@ -1236,7 +1236,7 @@ export function GraphView({
         </div>
         {/* 大节点优先：无视视野大小，强制只标连接数前 N 的笔记 */}
         <label
-          className="pointer-events-auto flex cursor-pointer items-center gap-1.5 rounded-lg border bg-background/95 px-2 py-1 text-xs shadow backdrop-blur"
+          className="pointer-events-auto flex cursor-pointer items-center gap-1.5 rounded-lg border bg-background/95 px-2 py-1 text-xs shadow"
           title={`无视视野大小，只标注连接数前 ${LABEL_HUB_COUNT} 的笔记节点；其余节点虚化 + 缩小且不显示文字（悬停/聚焦仍可看；放大到 ${Math.round(LABEL_FULL_ZOOM * 100)}% 以上时视野内节点仍全部标字）`}
         >
           <input
@@ -1249,7 +1249,7 @@ export function GraphView({
         </label>
         {/* 静止停帧：平均速度足够小就停住画面省电（静默停止，不给提示；与负载熔断的自动暂停是两回事） */}
         <label
-          className="pointer-events-auto flex cursor-pointer items-center gap-1.5 rounded-lg border bg-background/95 px-2 py-1 text-xs shadow backdrop-blur"
+          className="pointer-events-auto flex cursor-pointer items-center gap-1.5 rounded-lg border bg-background/95 px-2 py-1 text-xs shadow"
           title="全体节点平均速度足够小并持续约半秒后，停止力模拟画面（只为省电，静默停止、不给提示）；拖动节点、调整力参数、重新布局都会自动唤醒"
         >
           <input
@@ -1263,7 +1263,7 @@ export function GraphView({
         {/* 文献聚类下钻：只在「仅文献」档有意义 */}
         {tier === 'literature-only' && (
           <label
-            className="pointer-events-auto flex cursor-pointer items-center gap-1.5 rounded-lg border bg-background/95 px-2 py-1 text-xs shadow backdrop-blur"
+            className="pointer-events-auto flex cursor-pointer items-center gap-1.5 rounded-lg border bg-background/95 px-2 py-1 text-xs shadow"
             title="把文献按 Zotero 分类 + 标题词聚成几个簇：先只画这几个簇（其它簇不渲染），点一下簇就铺开它的成员文献。关掉 = 铺开全部文献节点"
           >
             <input
@@ -1277,7 +1277,7 @@ export function GraphView({
         )}
         {/* 聚类视图的面包屑：点哪一层回哪一层 */}
         {clusterTree && (
-          <div className="pointer-events-auto flex max-w-[22rem] flex-wrap items-center gap-1 rounded-lg border bg-background/95 px-2 py-1 text-xs shadow backdrop-blur">
+          <div className="pointer-events-auto flex max-w-[22rem] flex-wrap items-center gap-1 rounded-lg border bg-background/95 px-2 py-1 text-xs shadow">
             <button
               onClick={() => setDrill([])}
               className={
@@ -1317,7 +1317,7 @@ export function GraphView({
           </div>
         )}
         {autoPaused && (
-          <div className="pointer-events-auto flex items-center gap-2 rounded-lg border border-amber-400/60 bg-background/95 px-3 py-1.5 text-xs shadow backdrop-blur">
+          <div className="pointer-events-auto flex items-center gap-2 rounded-lg border border-amber-400/60 bg-background/95 px-3 py-1.5 text-xs shadow">
             布局已自动暂停（负载保护）
             <Button size="sm" className="h-6 px-2 text-[11px]" onClick={resumeSim}>
               继续
@@ -1348,7 +1348,7 @@ export function GraphView({
         </div>
 
         {panelOpen && (
-          <div className="pointer-events-auto w-64 rounded-lg border bg-background/95 p-3 text-xs shadow-lg backdrop-blur">
+          <div className="pointer-events-auto w-64 rounded-lg border bg-background/95 p-3 text-xs shadow-lg">
             <div className="mb-2 flex flex-wrap gap-1">
               {PHYSICS_PRESETS.map((p) => (
                 <Button
@@ -1775,7 +1775,7 @@ export function GraphView({
       </svg>
 
       {/* 统计信息 */}
-      <div className="pointer-events-none absolute bottom-3 left-3 rounded-md bg-background/80 px-3 py-1.5 text-xs text-muted-foreground backdrop-blur">
+      <div className="pointer-events-none absolute bottom-3 left-3 rounded-md bg-background/80 px-3 py-1.5 text-xs text-muted-foreground">
         {tierLabel} · 显示 {shownNotes.length + clusterNodes.length} / {notes.length} 篇笔记 · {shownEdges.length} 条连线 ·
         视野 {Math.round(cam.zoom * 100)}%
         {clusterTree ? (

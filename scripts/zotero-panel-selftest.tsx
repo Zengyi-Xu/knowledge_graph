@@ -8,6 +8,7 @@ import path from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { ZoteroNotesPanel } from '@/components/ZoteroNotesPanel'
 import type { ZoteroMarkupView } from '@/hooks/useZoteroMarkup'
+import type { ZoteroNoteSyncView } from '@/hooks/useZoteroNoteSync'
 import type { ZoteroAnnotationRecord, ZoteroNoteRecord } from '@/lib/zoteroMarkup'
 import { zoteroNoteMarker } from '@/lib/zoteroMarkup'
 
@@ -36,7 +37,12 @@ function view(overrides: Partial<ZoteroMarkupView> = {}): ZoteroMarkupView {
   }
 }
 
-const render = (props: Parameters<typeof ZoteroNotesPanel>[0]) => renderToStaticMarkup(ZoteroNotesPanel(props))
+type PanelProps = Parameters<typeof ZoteroNotesPanel>[0]
+const defaultNoteSync: ZoteroNoteSyncView = {
+  syncing: false, error: '', conflict: '', canSync: true, blockReason: '',
+  sync: async () => { throw new Error('SSR 里不应该真的同步笔记') },
+}
+const render = (props: Omit<PanelProps, 'noteSync'> & { noteSync?: ZoteroNoteSyncView }) => renderToStaticMarkup(<ZoteroNotesPanel {...props} noteSync={props.noteSync ?? defaultNoteSync} />)
 const noop = () => {}
 
 // ---- 没有 key：按钮禁用并说明原因 ----
@@ -87,6 +93,23 @@ check('Zotero 笔记里的标签不会进 DOM', !withData.includes('<img') && !w
 check('可画标注提供导出按钮', withData.includes('>导出<'))
 check('笔记提供导出与在 Zotero 中打开', withData.includes('导出到当前笔记') && withData.includes('在 Zotero 中打开'))
 check('面板自身没有删除/保存（Zotero 只读）', !withData.includes('>删除<') && !withData.includes('>保存<'))
+check('单篇入口明确不下载 PDF 且不修改 Zotero', withData.includes('仅本篇 · 不下载 PDF') && withData.includes('同步本篇标注') && withData.includes('不修改 Zotero'))
+check('单篇标注不再要求退出 Zotero', withData.includes('无需退出 Zotero') && !withData.includes('需先完全退出 Zotero'))
+check('面板提供独立的双向笔记同步入口', withData.includes('双向同步笔记') && withData.includes('PDF 引用会变成 Zotero 内可点击的跳转链接'))
+const compact = render({ compact: true, view: view({ file }), content: '', onExportNote: noop, onExportAnnotation: noop })
+check('阅读工作台窄栏默认折叠 Zotero 标注', compact.includes('aria-expanded="false"') && compact.includes('hidden=""'))
+check('折叠时保留标题与计数，隐藏同步按钮', compact.includes('Zotero 标注') && compact.includes('1 条高亮 · 1 条笔记') && !compact.includes('同步本篇标注'))
+const conflict = render({
+  view: view({ file }), content: '', onExportNote: noop, onExportAnnotation: noop,
+  noteSync: { ...defaultNoteSync, conflict: '本软件和 Zotero 自上次同步后都有修改，请选择保留哪一边' },
+})
+check('双边修改显示冲突且提供两个显式保留方向', conflict.includes('两边') || conflict.includes('都有修改'))
+check('冲突解决按钮说明覆盖方向', conflict.includes('保留本软件，覆盖 Zotero') && conflict.includes('保留 Zotero，覆盖当前正文'))
+const linked = render({
+  view: view({ file: { ...file, noteSync: { key: note.key, parentKey: note.parentKey, version: 1, localBase: '', remoteBase: '', syncedAt: 1 } } }),
+  content: '', onExportNote: noop, onExportAnnotation: noop,
+})
+check('已双向关联的笔记不再提供重复追加按钮', linked.includes('已关联正文') && !linked.includes('导出到当前笔记'))
 
 // ---- 已导出过的笔记：按钮禁用并改文案 ----
 const exported = render({

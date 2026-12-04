@@ -199,6 +199,7 @@ export function toMarkdown(note: Note): string {
     ...declarationLines(note),
   ]
   if (note.grade) fm.push(`grade: ${note.grade}`)
+  if (note.aiGenerated) fm.push('aiGenerated: true')
   // 文献元数据：空数组/空串也写出来，字段稳定存在，解析端简单
   if (note.type === 'literature' && note.literature) {
     const lit = note.literature
@@ -388,6 +389,7 @@ export function parseNoteMarkdown(text: string, fallbackBase: string): ParsedNot
       content: body,
       createdAt: created,
       updatedAt: updated,
+      ...(str('aigenerated') === 'true' ? { aiGenerated: true } : {}),
       ...(literature ? { literature } : {}),
     },
     needsRewrite,

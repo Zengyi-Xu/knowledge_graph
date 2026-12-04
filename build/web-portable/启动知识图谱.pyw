@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import shutil
@@ -22,6 +23,18 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 APP_ID = "KnowledgeGraph.Portable.Launcher.1.2.7"
 
 
+def runtime_fingerprint(root_dir: Path) -> str:
+    files = [Path("electron") / name for name in sorted(p.name for p in (root_dir / "electron").glob("*.cjs"))]
+    files += [Path("scripts") / name for name in ["local-web.mjs", "local-bridge.js", "vault-write-guard.mjs", "pdf-match.mjs"]]
+    digest = hashlib.sha256()
+    for relative in sorted(files, key=lambda value: value.as_posix()):
+        digest.update(relative.as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update((root_dir / relative).read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 class Launcher:
     def __init__(self) -> None:
         self.package_root = Path(__file__).resolve().parent
@@ -35,6 +48,7 @@ class Launcher:
         self.closing = False
 
         self._resolve_runtime()
+        self.runtime_fingerprint = runtime_fingerprint(self.root_dir)
         self.log_path = self.root_dir / "data" / "temp" / "web-server.log"
         self._read_port()
 
@@ -134,13 +148,18 @@ class Launcher:
         ttk.Label(footer, text="关闭窗口会最小化；“退出”会同时停止本次启动的服务。", foreground="#777777").pack(side="left")
         ttk.Button(footer, text="退出", command=self.exit_app).pack(side="right")
 
-    def service_running(self) -> bool:
+    def service_status(self) -> str:
         try:
             with urllib.request.urlopen(self.url + "/api/health", timeout=0.45) as response:
                 body = json.loads(response.read().decode("utf-8"))
-                return response.status == 200 and body.get("service") == "knowledge-graph-local"
+                if response.status != 200 or body.get("service") != "knowledge-graph-local":
+                    return "unavailable"
+                return "current" if body.get("backendFingerprint") == self.runtime_fingerprint else "stale"
         except Exception:
-            return False
+            return "unavailable"
+
+    def service_running(self) -> bool:
+        return self.service_status() == "current"
 
     def set_state(self, running: bool, message: str | None = None) -> None:
         if running:
@@ -169,6 +188,10 @@ class Launcher:
             log.write(f"\n=== kg-launcher-ui {time.strftime('%Y%m%d-%H%M%S')} ===\n")
 
     def start_service(self) -> None:
+        if self.service_status() == "stale":
+            self.set_state(False, "旧版本服务仍在运行")
+            messagebox.showerror("知识图谱", "检测到旧版本或其他目录的本地服务仍在运行。为避免使用旧后端，本次没有连接。\n\n请先保存笔记，再运行随附的停止脚本，最后重新启动。")
+            return
         if self.service_running():
             self.set_state(True, "服务已经运行")
             if not self.opened_once:

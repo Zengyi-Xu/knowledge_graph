@@ -1,8 +1,10 @@
 /**
- * Zotero 数据库只读访问。书目、分类和附件都从 sqlite 读取，绝不修改 Zotero。
+ * Zotero 只读访问。SQLite 空闲时直读；锁库时通过本机只读 API 读取，绝不修改 Zotero。
  */
 const fs = require('node:fs')
 const path = require('node:path')
+const zoteroLocalApi = require('./zoteroLocalApi.cjs')
+const zoteroApiReader = require('./zoteroApiReader.cjs')
 
 const SKIP_ITEM_TYPES = new Set(['attachment', 'annotation', 'note'])
 
@@ -35,7 +37,7 @@ function openReadonly(dbPath) {
     return new Database(dbPath, { readonly: true, fileMustExist: true })
   } catch (error) {
     const msg = String((error && error.message) || error)
-    if (/locked|busy/i.test(msg)) throw new Error('Zotero 数据库被占用：请先完全退出 Zotero 再同步')
+    if (/locked|busy/i.test(msg)) throw new Error('Zotero 数据库被占用：请稍后重试')
     throw new Error(`无法打开 Zotero 数据库：${msg}`)
   }
 }
@@ -377,4 +379,41 @@ function readZoteroMarkup(dbPath, zoteroKey, extraKeys) {
   }
 }
 
-module.exports = { readZotero, resolveZoteroPdf, resolveAttachmentPath, pdfFileNamesForItems, readZoteroMarkup }
+function isLocked(error) {
+  return /locked|busy|被占用/i.test(String(error?.message || error))
+}
+
+async function resolveZoteroPdfWithLiveFallback(dbPath, zoteroKey, extraKeys) {
+  try {
+    return resolveZoteroPdf(dbPath, zoteroKey, extraKeys)
+  } catch (error) {
+    if (!isLocked(error)) throw error
+    return zoteroApiReader.resolvePdf(dbPath, zoteroKey, extraKeys, zoteroLocalApi, resolveAttachmentPath)
+  }
+}
+
+function readZoteroWithLiveFallback(dbPath) {
+  try {
+    return readZotero(dbPath)
+  } catch (error) {
+    if (!isLocked(error)) throw error
+    return zoteroApiReader.readLibrary(dbPath, zoteroLocalApi, resolveAttachmentPath)
+  }
+}
+
+function readZoteroMarkupWithLiveFallback(dbPath, zoteroKey, extraKeys) {
+  try {
+    return readZoteroMarkup(dbPath, zoteroKey, extraKeys)
+  } catch (error) {
+    if (!isLocked(error)) throw error
+    return zoteroApiReader.readMarkup(dbPath, zoteroKey, extraKeys, zoteroLocalApi, resolveAttachmentPath)
+  }
+}
+
+module.exports = {
+  readZotero: readZoteroWithLiveFallback,
+  resolveZoteroPdf: resolveZoteroPdfWithLiveFallback,
+  resolveAttachmentPath,
+  pdfFileNamesForItems,
+  readZoteroMarkup: readZoteroMarkupWithLiveFallback,
+}

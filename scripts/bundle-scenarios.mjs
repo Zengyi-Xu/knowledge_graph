@@ -4,6 +4,7 @@
  *
  *   npm run budget:report      # 先跑一次，生成 perf/bundle-lanes.json（构建期预测）
  *   npm run test:bundle-scenarios
+ *   npm run test:bundle-scenarios -- --only=pdf   # 只跑 PDF；KG_PDF_SAMPLE 可指定本机 PDF 副本
  *
  * 断言（与 docs/BUNDLE_BUDGET.md 的加速预算一致）：
  *   1. 每个场景实际加载的 chunk 必须落在该场景的静态预测里（多出来的就是加载时机回退）
@@ -61,7 +62,7 @@ const tools = createRequire(import.meta.url)(tmpTools)
 
 const pdfPath = path.join(vault, '文献', '附件', 'example-paper.pdf')
 await fs.mkdir(path.dirname(pdfPath), { recursive: true })
-await fs.writeFile(pdfPath, minimalPdf())
+await fs.writeFile(pdfPath, process.env.KG_PDF_SAMPLE ? await fs.readFile(path.resolve(process.env.KG_PDF_SAMPLE)) : minimalPdf())
 
 const base = 1700000000000
 const notes = [
@@ -210,6 +211,38 @@ try {
   const pdfOpen = `document.querySelector('canvas')`
 
   const bootstrapSource = (editorMode) => `(() => {
+    delete Map.prototype.getOrInsert;
+    delete Map.prototype.getOrInsertComputed;
+    delete WeakMap.prototype.getOrInsert;
+    delete WeakMap.prototype.getOrInsertComputed;
+    const NativeWorker = window.Worker;
+    window.Worker = class extends NativeWorker {
+      constructor(url, options) {
+        const source = \`
+          delete Map.prototype.getOrInsert;
+          delete Map.prototype.getOrInsertComputed;
+          delete WeakMap.prototype.getOrInsert;
+          delete WeakMap.prototype.getOrInsertComputed;
+          self.postMessage({ kgPdfWorkerProbe: { phase: 'loading' } });
+          try {
+            await import(\${JSON.stringify(String(url))});
+            self.postMessage({ kgPdfWorkerProbe: {
+              phase: 'ready',
+              map: typeof Map.prototype.getOrInsertComputed,
+              weakMap: typeof WeakMap.prototype.getOrInsertComputed,
+              promise: typeof Promise.withResolvers,
+            } });
+          } catch (error) {
+            self.postMessage({ kgPdfWorkerProbe: { phase: 'error', message: error.message, stack: error.stack } });
+            throw error;
+          }
+        \`;
+        super(URL.createObjectURL(new Blob([source], { type: 'text/javascript' })), options);
+        this.addEventListener('message', (event) => {
+          if (event.data?.kgPdfWorkerProbe) window.__kgPdfWorkerProbe = event.data.kgPdfWorkerProbe;
+        });
+      }
+    };
     for (const prefix of ['kg-', 'kg-dev-']) {
       localStorage.setItem(prefix + 'vault-dir-v1', ${JSON.stringify(vault)});
       localStorage.setItem(prefix + 'vault-watch-v1', '0');
@@ -289,7 +322,9 @@ try {
   ]
 
   const results = []
-  for (const scenario of SCENARIOS) {
+  const selected = process.argv.find((arg) => arg.startsWith('--only='))?.slice('--only='.length).split(',')
+  if (selected?.some((key) => !SCENARIOS.some((scenario) => scenario.key === key))) throw new Error(`未知场景：${selected.join(', ')}`)
+  for (const scenario of SCENARIOS.filter(({ key }) => !selected || selected.includes(key))) {
     requested.clear()
     const injection = await send('Page.addScriptToEvaluateOnNewDocument', { source: bootstrapSource(scenario.mode) })
     await send('Page.navigate', { url: local.origin })
@@ -315,6 +350,33 @@ try {
         `({ tabs: [...document.querySelectorAll('[role="tab"]')].map((t) => t.textContent.trim()), table: Boolean(document.querySelector('table')), pdfButton: Boolean(document.querySelector('button[title="在软件内全屏阅读 PDF"]')), text: document.body.innerText.replace(/\\s+/g, ' ').slice(0, 400) })`,
       )
       console.log(`      ↳ 诊断：${JSON.stringify(diagnosis)}`)
+    }
+    if (scenario.key === 'pdf') {
+      // Qt WebEngine 140 没有 Map/WeakMap upsert，但已支持 Promise.withResolvers；按真实缺失范围模拟。
+      // 主线程与独立 worker realm 分别验证；只补主线程会漏掉 PDF 解析，只换 worker 会漏掉文字层。
+      const pdfReady = `(() => {
+        const canvas = document.querySelector('[data-pdf-page="1"] canvas');
+        const probe = window.__kgPdfWorkerProbe;
+        if (!canvas || !probe) return false;
+        const ctx = canvas.getContext('2d');
+        if (!ctx || !canvas.width || !canvas.height) return false;
+        const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+        let painted = false;
+        for (let i = 3; i < pixels.length; i += 64) if (pixels[i]) { painted = true; break; }
+        const text = document.querySelector('[data-pdf-page="1"] .textLayer')?.textContent?.trim();
+        const mainCompatible = typeof Map.prototype.getOrInsertComputed === 'function'
+          && typeof WeakMap.prototype.getOrInsertComputed === 'function';
+        return mainCompatible && painted && Boolean(text) && !document.body.innerText.includes('本页渲染失败')
+          && probe.map === 'function' && probe.weakMap === 'function' && probe.promise === 'function';
+      })()`
+      const rendered = await waitFor(pdfReady, 30000)
+      const diagnosis = await evaluate(`({
+        error: document.body.innerText.match(/本页渲染失败[^\\n]*/)?.[0] || '',
+        text: document.querySelector('[data-pdf-page="1"] .textLayer')?.textContent?.slice(0, 100) || '',
+        main: { map: typeof Map.prototype.getOrInsertComputed, weakMap: typeof WeakMap.prototype.getOrInsertComputed },
+        worker: window.__kgPdfWorkerProbe || null,
+      })`)
+      check('pdf：旧 JS 环境下 canvas 实际出图、文字层可用', rendered, JSON.stringify(diagnosis))
     }
     check(
       `${scenario.key}：没有多加载预测之外的 chunk`,

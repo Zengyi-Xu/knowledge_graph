@@ -6,6 +6,7 @@ import { Bold, Code, Heading1, Heading2, Heading3, Italic, Link as LinkIcon, Lis
 import type { Note } from '@/types/note'
 import type { PreviewTheme } from '@/lib/previewTheme'
 import { resolveNoteImages } from '@/lib/noteImages'
+import { wikiTarget } from '@/lib/noteRelations'
 import vditorStyles from 'vditor/dist/index.css?inline'
 import liveStyles from './WysiwygEditor.css?inline'
 
@@ -35,6 +36,16 @@ interface Props {
 
 const WIKI_ICON =
   '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 2.5 3 8l2.5 5.5M10.5 2.5 13 8l-2.5 5.5"/></svg>'
+
+// Σ 借用 lucide 的 sigma 路径：行内公式脚下多一条基线，公式块上下各一条线（另起一行的示意）
+const INLINE_MATH_ICON =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12.6 5.4v-1.2a1 1 0 0 0-1-1H5.2a.4.4 0 0 0-.3.64l3.6 4.56a1.4 1.4 0 0 1 0 1.8l-3.6 4.36a.4.4 0 0 0 .3.64h6.4a1 1 0 0 0 1-1v-1.2"/><path d="M2 13.6h12" opacity=".55"/></svg>'
+const MATH_BLOCK_ICON =
+  '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12.6 5.4v-1.2a1 1 0 0 0-1-1H5.2a.4.4 0 0 0-.3.64l3.6 4.56a1.4 1.4 0 0 1 0 1.8l-3.6 4.36a.4.4 0 0 0 .3.64h6.4a1 1 0 0 0 1-1v-1.2"/><path d="M2 2.4h12M2 13.6h12" opacity=".55"/></svg>'
+
+const SUBSCRIPT_ICON = '<svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><text x="1" y="11" font-size="11">x</text><text x="9" y="15" font-size="8">2</text></svg>'
+const SUPERSCRIPT_ICON = '<svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><text x="1" y="13" font-size="11">x</text><text x="9" y="8" font-size="8">2</text></svg>'
+const HIGHLIGHT_ICON = '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4"><path d="m3 10 6-6 3 3-6 6H3v-3Z"/><path d="M2 15h12" stroke-width="3" stroke="currentColor" opacity=".45"/></svg>'
 
 const TOOLBAR_BASE: Array<string | IMenuItem> = [
   // 标题按钮自带的 ⌘H 在浏览器里是「历史记录」，按了只会跳页；这里换成 Alt+1…6 并在提示里写清楚
@@ -113,12 +124,56 @@ function scopeCss(css: string, scope: string): string {
   return out + buf
 }
 
+/** Vditor 的 sub/sup 扩展只认简写；旧 HTML 在编辑表面转换为等价语法，代码片段除外。 */
+function legacySubSupToMarkdown(value: string): string {
+  let fence: { mark: string; length: number } | null = null
+  return value.split('\n').map((line) => {
+    const opening = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1]
+    if (fence) {
+      if (opening?.[0] === fence.mark && opening.length >= fence.length) fence = null
+      return line
+    }
+    if (opening) {
+      fence = { mark: opening[0], length: opening.length }
+      return line
+    }
+    return line.replace(/(`+)(.*?)\1|<sub>([^<>~\n]+)<\/sub>|<sup>([^<>^\n]+)<\/sup>/gi,
+      (match, ticks: string | undefined, _code: string | undefined, sub: string | undefined, sup: string | undefined) => {
+        if (ticks) return match
+        return sub !== undefined ? `~${sub}~` : `^${sup}^`
+      })
+  }).join('\n')
+}
+
 const WIKI_RE = /\[\[([^[\]]+)\]\]/
 
 /** 正在输入的「半条双链」：光标前最近的一段 `[[查询词`（与经典模式的补全触发规则一致） */
 const WIKI_OPEN_RE = /\[\[([^[\]]*)$/
 
 const clampNum = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
+
+// ---- 内置 KaTeX 的运行时缓存（katex 本体必须留在懒加载 chunk，见 docs/BUNDLE_BUDGET.md）----
+let katexRuntime: typeof import('@/lib/katexRuntime') | null = null
+let katexRuntimeLoading: Promise<void> | null = null
+const ensureKatexRuntime = () => {
+  if (!katexRuntimeLoading) {
+    katexRuntimeLoading = import('@/lib/katexRuntime').then((m) => {
+      katexRuntime = m
+    })
+  }
+  return katexRuntimeLoading
+}
+
+/** 把 Vditor 预览层补回 KaTeX 渲染。已加载时同步执行：MutationObserver 回调是微任务、
+ *  先于绘制，同帧写回就不会闪过一帧原始 LaTeX（行高突变就是「在行内公式附近打字抖动」的来源）；
+ *  首次加载（懒加载 chunk 还没到）才退化为异步。 */
+const hydrateMathNow = (root: HTMLElement) => {
+  if (katexRuntime) {
+    katexRuntime.hydrateVditorMath(root)
+  } else {
+    void ensureKatexRuntime().then(() => hydrateMathNow(root))
+  }
+}
 
 /** 光标后面的第一段文本：先看同级兄弟，再往元素内部找（Vditor 的 <wbr> 会把一个文本节点拆成两段） */
 function nextTextNode(from: Node): Text | null {
@@ -167,7 +222,8 @@ function decorateWikilinks(root: HTMLElement, notes: Note[]) {
       const m = rest.match(WIKI_RE)
       if (!m || m.index === undefined) break
       if (m.index > 0) frag.appendChild(document.createTextNode(rest.slice(0, m.index)))
-      const title = m[1]
+      const raw = m[1]
+      const title = wikiTarget(raw)
       const found = titles.has(title.toLowerCase())
       const span = document.createElement('span')
       span.className = 'kg-wiki'
@@ -177,7 +233,7 @@ function decorateWikilinks(root: HTMLElement, notes: Note[]) {
       const open = document.createElement('span')
       open.className = 'kg-wiki-bracket'
       open.textContent = '[['
-      const label = document.createTextNode(title)
+      const label = document.createTextNode(raw.includes('|') ? raw.slice(raw.indexOf('|') + 1) : raw)
       const close = document.createElement('span')
       close.className = 'kg-wiki-bracket'
       close.textContent = ']]'
@@ -355,6 +411,92 @@ export default function WysiwygEditor({ value, onChange, onOpenNote, onCreateNot
     if (!applyCaret()) requestAnimationFrame(applyCaret)
   }
 
+  /** 在「编辑区拼接文本」的坐标系里，把刚插入文本的 [start, end) 区间设为选区。
+   *  依据是光标前文本必须以 inserted 结尾（插入恰好落在光标前）；Vditor 的 <wbr> 会拆文本节点，
+   *  所以要按拼接文本的绝对偏移走一遍文本节点。重排是分阶段的，第一次没找齐就下一帧再试。 */
+  const selectInsertedRange = (inserted: string, start: number, end: number) => {
+    const apply = () => {
+      const sel = window.getSelection()
+      const editor = hostRef.current?.querySelector<HTMLElement>('.vditor-reset')
+      if (!sel || sel.rangeCount === 0 || !editor) return false
+      const caret = sel.getRangeAt(0)
+      if (!editor.contains(caret.startContainer)) return false
+      const uptoCaret = document.createRange()
+      uptoCaret.setStart(editor, 0)
+      uptoCaret.setEnd(caret.startContainer, caret.startOffset)
+      const text = uptoCaret.toString()
+      if (!text.endsWith(inserted)) return false
+      const from = text.length - inserted.length
+      const anchorOffset = from + start
+      const focusOffset = from + end
+      const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT)
+      let acc = 0
+      let anchor: { node: Text; offset: number } | null = null
+      let focus: { node: Text; offset: number } | null = null
+      for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+        const len = node.data.length
+        if (!anchor && anchorOffset <= acc + len) anchor = { node, offset: anchorOffset - acc }
+        if (!focus && focusOffset <= acc + len) {
+          focus = { node, offset: focusOffset - acc }
+          break
+        }
+        acc += len
+      }
+      if (!anchor || !focus) return false
+      const range = document.createRange()
+      range.setStart(anchor.node, anchor.offset)
+      range.setEnd(focus.node, focus.offset)
+      sel.removeAllRanges()
+      sel.addRange(range)
+      return true
+    }
+    if (!apply()) requestAnimationFrame(apply)
+  }
+
+  const insertInlineMarker = (marker: '~' | '^' | '==') => {
+    const vditor = vditorRef.current
+    if (!vditor) return
+    const sel = window.getSelection()
+    const range = sel?.rangeCount ? sel.getRangeAt(0) : null
+    const selected = range && hostRef.current?.contains(range.commonAncestorContainer) ? sel?.toString() ?? '' : ''
+    const start = range?.startContainer
+    const startElement = start instanceof Element ? start : start?.parentElement
+    const tag = marker === '~' ? 'sub' : marker === '^' ? 'sup' : 'mark'
+    const formatted = startElement?.closest(tag)
+    if (range && formatted?.getAttribute('data-marker') === marker && (!selected || selected === formatted.textContent)) {
+      range.selectNode(formatted)
+      range.deleteContents()
+      vditor.insertValue(formatted.textContent ?? '')
+      vditor.focus()
+      return
+    }
+    const inserted = `${marker}${selected || ' '}${marker}`
+    if (selected && range) range.deleteContents()
+    vditor.insertValue(inserted)
+    vditor.focus()
+    if (!selected) selectInsertedRange(inserted, marker.length, marker.length + 1)
+  }
+
+  /** 工具栏「行内公式」：插入 `$ $` 并选中中间的空格，打字直接替换成公式，得到干净的 `$x$`。
+   *  （`$ $` 因开括号后是空格不会被当成公式，选中态替换成 `$x$` 才会解析；若只挪开光标，
+   *  留下的 `$ $` 是普通文本，无害。） */
+  const insertInlineMath = () => {
+    const vditor = vditorRef.current
+    if (!vditor) return
+    vditor.insertValue('$ $')
+    vditor.focus()
+    selectInsertedRange('$ $', 1, 2)
+  }
+
+  /** 工具栏「公式块」：在当前块之后另起一行插入空公式块（Md2VditorDOM 产出真正的 math-block，
+   *  光标落进隐藏源码，Vditor 会自动弹出公式编辑浮层），用户直接输入 LaTeX。 */
+  const insertMathBlock = () => {
+    const vditor = vditorRef.current
+    if (!vditor) return
+    vditor.insertMD('$$\n\n$$')
+    vditor.focus()
+  }
+
   const decorate = () => {
     const root = hostRef.current?.querySelector('.vditor-wysiwyg')
     if (!root) return
@@ -362,9 +504,7 @@ export default function WysiwygEditor({ value, onChange, onOpenNote, onCreateNot
     // vault 插图（./attachments/img-…）：把编辑器渲染出的相对路径换成 blob URL
     resolveNoteImages(root as HTMLElement)
     if (root.querySelector('.vditor-wysiwyg__block[data-type^="math-"]')) {
-      void import('@/lib/katexRuntime').then(({ hydrateVditorMath }) => {
-        if (hostRef.current?.contains(root)) hydrateVditorMath(root as HTMLElement)
-      })
+      hydrateMathNow(root as HTMLElement)
     }
   }
 
@@ -377,9 +517,22 @@ export default function WysiwygEditor({ value, onChange, onOpenNote, onCreateNot
       name: 'wiki', tip: '双链', icon: WIKI_ICON,
       click: insertWikiPair,
     }
+    const inlineMathItem: IMenuItem = {
+      name: 'math-inline', tip: '行内公式', icon: INLINE_MATH_ICON,
+      click: insertInlineMath,
+    }
+    const mathBlockItem: IMenuItem = {
+      name: 'math-block', tip: '公式块（另起一行）', icon: MATH_BLOCK_ICON,
+      click: insertMathBlock,
+    }
+    const markerItems: IMenuItem[] = [
+      { name: 'subscript', tip: '下标（Ctrl+=）', icon: SUBSCRIPT_ICON, click: () => insertInlineMarker('~') },
+      { name: 'superscript', tip: '上标（Ctrl+Shift+=）', icon: SUPERSCRIPT_ICON, click: () => insertInlineMarker('^') },
+      { name: 'highlight', tip: '高亮（Ctrl+Shift+H）', icon: HIGHLIGHT_ICON, click: () => insertInlineMarker('==') },
+    ]
     const vditor = new Vditor(el, {
       mode: 'wysiwyg',
-      value,
+      value: legacySubSupToMarkdown(value),
       cdn: 'vditor',
       lang: 'zh_CN',
       theme: document.documentElement.classList.contains('dark') ? 'dark' : 'classic',
@@ -387,11 +540,14 @@ export default function WysiwygEditor({ value, onChange, onOpenNote, onCreateNot
       // 关掉 Vditor 自带的「内容列居中」排版（它会把工具栏推到中间），改由 CSS 做 Word 式左对齐
       preview: {
         maxWidth: 10000,
-        // 允许 `$10\\log…$` 这类以数字开头的行内公式；渲染由本应用内置的
-        // KaTeX 完成，不依赖 Vditor 的外部 CDN 脚本。
-        math: { engine: 'KaTeX', inlineDigit: true },
+        markdown: { mark: true, sup: true, sub: true },
+        // inlineDigit 允许 `$10\\log…$` 这类以数字开头的行内公式。渲染由本应用内置的 KaTeX
+        // 完成（MutationObserver → hydrateVditorMath）；给 Vditor 一个它认不得的引擎名让它
+        // 跳过自带 CDN 加载 —— 本部署没有 dist/js/katex，那个脚本必然 404，而且每次输入
+        // 重建块都会重复往 <head> 挂一条必然失败的 <script>。
+        math: { engine: 'none', inlineDigit: true } as unknown as IMath,
       },
-      toolbar: [...TOOLBAR_BASE.slice(0, 12), wikiItem, ...TOOLBAR_BASE.slice(12)],
+      toolbar: [...TOOLBAR_BASE.slice(0, 12), inlineMathItem, mathBlockItem, wikiItem, ...markerItems, ...TOOLBAR_BASE.slice(12)],
       link: {
         // 外部链接交给系统浏览器；编辑区内不做应用内跳转
         click: (bom) => {
@@ -438,22 +594,27 @@ export default function WysiwygEditor({ value, onChange, onOpenNote, onCreateNot
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // 外部写入（同步/AI 更新等）才回写编辑器，避免打字中被自己的 onChange 回写打断光标
+  // 外部写入（同步等）才回写编辑器，避免打字中被自己的 onChange 回写打断光标
   useEffect(() => {
     if (!ready) return
     if (value === lastEmittedRef.current) return
     lastEmittedRef.current = value
-    vditorRef.current?.setValue(value)
+    vditorRef.current?.setValue(legacySubSupToMarkdown(value))
   }, [value, ready])
 
   // Vditor 的渲染/重排全是异步多阶段的（输入、代码高亮、setValue 都会改写 DOM）。
-  // 用 MutationObserver 在任意改写后补双链装饰；装饰本身幂等，不会死循环。
+  // 用 MutationObserver 在任意改写后补装饰；装饰本身幂等，不会死循环。
+  // 公式必须同步补回（微任务先于绘制）：等 rAF 的话中间会闪过一帧未渲染的 LaTeX 源码，
+  // 含公式的行高先塌后涨 —— 这就是在行内公式附近打字时看到的抖动。
   useEffect(() => {
     if (!ready) return
     const root = hostRef.current?.querySelector('.vditor-wysiwyg')
     if (!root) return
     let scheduled = false
     const observer = new MutationObserver(() => {
+      if (root.querySelector('.vditor-wysiwyg__block[data-type^="math-"]')) {
+        hydrateMathNow(root as HTMLElement)
+      }
       if (scheduled) return
       scheduled = true
       requestAnimationFrame(() => {
@@ -536,22 +697,65 @@ export default function WysiwygEditor({ value, onChange, onOpenNote, onCreateNot
     // pickSuggestion 只读 ref，闭包稳定
   }, [ready, suggest, suggestCandidates, suggestIndex])
 
-  // ---- 标题快捷键：Alt+1…6 ----
-  // Vditor 自己只做了 Ctrl+Alt+1…6；浏览器里 Ctrl+1…8 是切换标签页，用户按下去只会跳走
-  // （这就是「小标题没有快捷键、似乎会和切换 tab 重合」的来源）。这里补一套不冲突的 Alt+N，
-  // 并把按键翻译成 Vditor 自己的组合键 —— 「已经是这一级标题就取消」的语义也复用它，不在应用里重写。
+  // 标题、行内格式和表格边界快捷键都转发给 Vditor 自己的命令，存储与撤销仍由它处理。
   useEffect(() => {
     if (!ready) return
     const el = hostRef.current
     if (!el) return
+    let disposed = false
     const onKeydown = (e: KeyboardEvent) => {
-      if (e.isComposing || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
-      const m = /^(?:Digit|Numpad)([1-6])$/.exec(e.code)
-      if (!m) return
+      if (e.isComposing) return
       const sel = window.getSelection()
       if (!sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) return
       const editor = el.querySelector('.vditor-reset')
       if (!editor) return
+      const node = sel.anchorNode
+      const cell = (node instanceof Element ? node : node?.parentElement)?.closest('td, th') as HTMLTableCellElement | null
+
+      if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && cell) {
+        const row = cell.parentElement as HTMLTableRowElement
+        const table = row.closest('table') as HTMLTableElement
+        if (table.rows[table.rows.length - 1] !== row || row.cells[row.cells.length - 1] !== cell) return
+        e.preventDefault()
+        e.stopPropagation()
+        const tableIndex = [...editor.querySelectorAll('table')].indexOf(table)
+        const rowCount = table.rows.length
+        editor.dispatchEvent(new KeyboardEvent('keydown', {
+          key: '=', code: 'Equal', ctrlKey: true, bubbles: true, cancelable: true,
+        }))
+        const focusNewRow = () => {
+          if (disposed) return
+          const current = editor.querySelectorAll('table')[tableIndex]
+          if (current && current.rows.length > rowCount) {
+            const next = current.rows[current.rows.length - 1].cells[cell.cellIndex]
+            const range = document.createRange()
+            range.selectNodeContents(next)
+            range.collapse(false)
+            sel.removeAllRanges()
+            sel.addRange(range)
+            return
+          }
+          requestAnimationFrame(focusNewRow)
+        }
+        requestAnimationFrame(focusNewRow)
+        return
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !cell) {
+        const marker = e.code === 'Equal' ? (e.shiftKey ? 'superscript' : 'subscript')
+          : e.shiftKey && e.key.toLowerCase() === 'h' ? 'highlight' : null
+        if (marker) {
+          e.preventDefault()
+          e.stopPropagation()
+          el.querySelector<HTMLElement>(`.vditor-toolbar button[data-type="${marker}"]`)?.click()
+        }
+        return
+      }
+
+      // Vditor 只实现了 Ctrl+Alt+1…6；Ctrl+1…8 留给浏览器切标签页。
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+      const m = /^(?:Digit|Numpad)([1-6])$/.exec(e.code)
+      if (!m) return
       e.preventDefault()
       e.stopPropagation()
       editor.dispatchEvent(new KeyboardEvent('keydown', {
@@ -559,7 +763,10 @@ export default function WysiwygEditor({ value, onChange, onOpenNote, onCreateNot
       }))
     }
     el.addEventListener('keydown', onKeydown, true)
-    return () => el.removeEventListener('keydown', onKeydown, true)
+    return () => {
+      disposed = true
+      el.removeEventListener('keydown', onKeydown, true)
+    }
   }, [ready])
 
   // ---- 选中文字浮出排版条（Word 的迷你工具栏）----
@@ -636,9 +843,10 @@ export default function WysiwygEditor({ value, onChange, onOpenNote, onCreateNot
     const title = span.dataset.title ?? (span.textContent ?? '').replace(/^\[\[|\]\]\??$/g, '')
     if (!title) return
     const { onOpenNote: open, onCreateNote: create, notes: all } = navRef.current
-    const found = all.find((n) => n.title === title)
+    const target = wikiTarget(title).toLowerCase()
+    const found = all.find((n) => n.title.trim().toLowerCase() === target)
     if (found) open(found.id)
-    else create(title)
+    else if (target) create(title)
   }
 
   return (

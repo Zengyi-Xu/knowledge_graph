@@ -188,7 +188,7 @@ function summarizeCollections(items: ZoteroItem[]) {
 async function main() {
   const args = parseArgs(process.argv.slice(2))
   const started = Date.now()
-  const read = readZotero(args.db) as { collections: string[]; items: ZoteroItem[] }
+  const read = await readZotero(args.db) as { collections: string[]; items: ZoteroItem[] }
   const items = args.limit ? read.items.slice(0, args.limit) : read.items
   const loaded = await loadVaultNotes(args.vault, args.allowMissing)
   const plan = planZoteroImport(items, loaded.notes)

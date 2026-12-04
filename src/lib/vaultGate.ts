@@ -30,7 +30,7 @@ export const WRITER_VERSION = 2
  * 能力名 = front matter 字段名。声明了 requiredCapabilities 的笔记，写入方必须能重新生成
  * 这些字段才有权回写；否则只读。2026-10-13 丢的就是这两个字段，所以它们是第一批能力。
  */
-export const CAPABILITY_FIELDS = ['zoteroKeys', 'localPdf'] as const
+export const CAPABILITY_FIELDS = ['zoteroKeys', 'localPdf', 'aiGenerated'] as const
 
 /** `toMarkdown` 会重新生成的字段（小写）：不在这张表里的字段一律原样带回（未知字段保留） */
 export const WRITER_FIELDS: readonly string[] = [
@@ -40,6 +40,7 @@ export const WRITER_FIELDS: readonly string[] = [
   'title',
   'type',
   'grade',
+  'aigenerated',
   'authors',
   'venue',
   'year',
@@ -106,6 +107,7 @@ export function requiredCapabilitiesFor(note: Note): string[] {
   const out: string[] = []
   if (lit?.zoteroKeys?.length) out.push('zoteroKeys')
   if (lit?.localPdf) out.push('localPdf')
+  if (note.aiGenerated) out.push('aiGenerated')
   return out
 }
 

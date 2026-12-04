@@ -1,6 +1,6 @@
 /**
  * 本机 AI 网关调用。支持两个提供方：
- * - kimi：Kimi Code 的 anthropic-messages 兼容网关（key 从 openclaw.json 只读提取）
+ * - kimi：与 Kimi Code 相同的模型、OpenAI 兼容端点和登录凭据；兼容旧 openclaw 配置
  * - deepseek：DeepSeek 官方 OpenAI 兼容接口（key 从 ZCode 的 provider_config.json 只读提取）
  *
  * 安全红线（写死）：
@@ -12,8 +12,10 @@ const fs = require('node:fs')
 const path = require('node:path')
 
 const HOME = process.env.USERPROFILE || process.env.HOME || ''
+const KIMI_CODE_HOME = process.env.KIMI_CODE_HOME || path.join(HOME, '.kimi-code')
 
-const DEFAULT_CONFIG = path.join(HOME, '.kimi', 'kimi-claw', 'openclaw.json')
+const DEFAULT_CONFIG = path.join(KIMI_CODE_HOME, 'config.toml')
+const LEGACY_KIMI_CONFIG = path.join(HOME, '.kimi', 'kimi-claw', 'openclaw.json')
 /** ZCode 桌面端的 provider 配置（DeepSeek key 的“单一来源”，只读） */
 const DEFAULT_DEEPSEEK_CONFIG = path.join(HOME, '.zcode', 'v2', 'provider_config.json')
 /** 备用来源：DSH 的凭据文件（与 ZCode 当前使用的是同一把 key） */
@@ -28,36 +30,147 @@ function maskKey(key) {
   return `${key.slice(0, 6)}…${key.slice(-4)}`
 }
 
-/**
- * 从 openclaw.json 提取 kimi-coding 网关配置。
- * @param {string} [configPath] 配置文件绝对路径（默认 ~/.kimi/kimi-claw/openclaw.json）
- * @returns {{ ok: true, baseUrl, apiKey, model, headers } | { ok: false, error }}
- */
-function loadKimiConfig(configPath = DEFAULT_CONFIG) {
-  let raw
-  try {
-    raw = fs.readFileSync(configPath, 'utf-8')
-  } catch {
-    return { ok: false, error: `找不到 Kimi Code 配置文件：${configPath}` }
+function tomlKey(raw) {
+  const key = raw.trim()
+  if (key.startsWith('"')) {
+    try { return JSON.parse(key) } catch { return '' }
   }
+  return key.replace(/^'|'$/g, '')
+}
+
+/** 只解析 Kimi Code 配置用到的 TOML 表、字符串和数字，不引入第三方运行时依赖。 */
+function parseKimiToml(raw) {
+  const root = {}
+  let target = root
+  for (const sourceLine of raw.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    const line = sourceLine.trim()
+    if (!line || line.startsWith('#')) continue
+    const section = line.match(/^\[([^\[\]]+)\]$/)
+    if (section) {
+      const keys = section[1].match(/"(?:\\.|[^"])*"|'[^']*'|[^.]+/g) || []
+      target = root
+      for (const rawKey of keys) {
+        const key = tomlKey(rawKey)
+        if (!key) return null
+        if (!target[key] || typeof target[key] !== 'object') target[key] = {}
+        target = target[key]
+      }
+      continue
+    }
+    const assignment = line.match(/^("(?:\\.|[^"])*"|'[^']*'|[A-Za-z0-9_-]+)\s*=\s*(.*)$/)
+    if (!assignment) continue
+    const key = tomlKey(assignment[1])
+    const value = assignment[2].trim()
+    if (value.startsWith('"')) {
+      try { target[key] = JSON.parse(value) } catch { /* 忽略不完整的非目标字段 */ }
+    } else if (value.startsWith("'") && value.endsWith("'")) {
+      target[key] = value.slice(1, -1)
+    } else if (/^-?\d+(?:\.\d+)?$/.test(value)) {
+      target[key] = Number(value)
+    }
+  }
+  return root
+}
+
+function readJsonFile(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf-8')) } catch { return null }
+}
+
+function kimiOAuthToken(oauth) {
+  if (!oauth || oauth.storage !== 'file' || typeof oauth.key !== 'string') return { apiKey: '' }
+  const name = oauth.key.split('/').pop() || ''
+  if (!/^[A-Za-z0-9._-]+$/.test(name)) return { apiKey: '', error: 'Kimi Code OAuth 凭据名不合法' }
+  const file = path.join(KIMI_CODE_HOME, 'credentials', `${name}.json`)
+  const credential = readJsonFile(file)
+  if (!credential || typeof credential.access_token !== 'string') {
+    return { apiKey: '', error: `找不到 Kimi Code 登录凭据：${file}；请先在 Kimi Code 登录` }
+  }
+  if (Number(credential.expires_at) * 1000 <= Date.now() + 5000) {
+    return { apiKey: '', error: 'Kimi Code 登录凭据已过期；请打开 Kimi Code 刷新登录后重试' }
+  }
+  return { apiKey: credential.access_token }
+}
+
+function loadCurrentKimiConfig(raw, configPath) {
+  const json = parseKimiToml(raw)
+  const models = json?.models && typeof json.models === 'object' ? json.models : {}
+  const aliases = Object.keys(models)
+  const defaultAlias = typeof json?.default_model === 'string' ? json.default_model : ''
+  const alias = models[defaultAlias]
+    ? defaultAlias
+    : aliases.find((key) => json?.providers?.[models[key]?.provider]?.type === 'kimi')
+  const selected = alias ? models[alias] : null
+  const provider = selected && typeof selected.provider === 'string' ? json?.providers?.[selected.provider] : null
+  if (!provider || provider.type !== 'kimi' || typeof selected.model !== 'string' || !selected.model) {
+    return { ok: false, error: `Kimi Code 配置里没有可用的 Kimi 默认模型：${configPath}` }
+  }
+  const env = provider.env && typeof provider.env === 'object' ? provider.env : {}
+  let apiKey = typeof provider.api_key === 'string' ? provider.api_key.trim() : ''
+  if (!apiKey && typeof provider.api_key_env === 'string') apiKey = (process.env[provider.api_key_env] || '').trim()
+  if (!apiKey && typeof env.KIMI_API_KEY === 'string') apiKey = env.KIMI_API_KEY.trim()
+  let credential = 'apiKey'
+  if (!apiKey) {
+    const oauth = kimiOAuthToken(provider.oauth)
+    apiKey = oauth.apiKey
+    credential = 'oauth'
+    if (!apiKey) return { ok: false, error: oauth.error || 'Kimi Code 未配置 API key 或 OAuth 登录' }
+  }
+  const baseUrl = provider.base_url || env.KIMI_BASE_URL || 'https://api.moonshot.ai/v1'
+  if (typeof baseUrl !== 'string' || !baseUrl.trim()) return { ok: false, error: 'Kimi Code 配置缺少 base_url' }
+  const modelIds = aliases
+    .filter((key) => models[key]?.provider === selected.provider && typeof models[key]?.model === 'string')
+    .map((key) => models[key].model)
+  return {
+    ok: true,
+    baseUrl: baseUrl.replace(/\/+$/, ''),
+    apiKey,
+    model: selected.model,
+    models: [selected.model, ...modelIds.filter((model) => model !== selected.model)],
+    headers: provider.custom_headers && typeof provider.custom_headers === 'object' ? provider.custom_headers : {},
+    protocol: 'openai',
+    credential,
+  }
+}
+
+function loadLegacyKimiConfig(raw, configPath) {
   let json
-  try {
-    json = JSON.parse(raw)
-  } catch {
-    return { ok: false, error: 'Kimi Code 配置文件不是合法 JSON' }
-  }
+  try { json = JSON.parse(raw) } catch { return { ok: false, error: `Kimi Code 配置文件不是合法 TOML/JSON：${configPath}` } }
   const provider = json?.models?.providers?.['kimi-coding']
   if (!provider || typeof provider.baseUrl !== 'string' || typeof provider.apiKey !== 'string') {
-    return { ok: false, error: '配置里缺少 models.providers.kimi-coding（baseUrl/apiKey）' }
+    return { ok: false, error: '旧配置里缺少 models.providers.kimi-coding（baseUrl/apiKey）' }
   }
   const model = Array.isArray(provider.models) && provider.models[0]?.id ? provider.models[0].id : ''
-  if (!model) return { ok: false, error: '配置里 kimi-coding 没有可用模型' }
+  if (!model) return { ok: false, error: '旧配置里 kimi-coding 没有可用模型' }
   return {
     ok: true,
     baseUrl: provider.baseUrl.replace(/\/+$/, ''),
     apiKey: provider.apiKey,
     model,
+    models: [model],
     headers: provider.headers && typeof provider.headers === 'object' ? provider.headers : {},
+    protocol: 'anthropic',
+    credential: 'apiKey',
+  }
+}
+
+/** 优先读现行 ~/.kimi-code/config.toml；不存在或不可用时回退旧 openclaw.json。 */
+function loadKimiConfig(configPath = DEFAULT_CONFIG) {
+  let raw
+  try { raw = fs.readFileSync(configPath, 'utf-8') } catch {
+    if (configPath === DEFAULT_CONFIG) {
+      try { raw = fs.readFileSync(LEGACY_KIMI_CONFIG, 'utf-8'); configPath = LEGACY_KIMI_CONFIG } catch {
+        return { ok: false, error: `找不到 Kimi Code 配置文件：${configPath}` }
+      }
+    } else return { ok: false, error: `找不到 Kimi Code 配置文件：${configPath}` }
+  }
+  const current = raw.trimStart().startsWith('{')
+    ? loadLegacyKimiConfig(raw, configPath)
+    : loadCurrentKimiConfig(raw, configPath)
+  if (current.ok || configPath !== DEFAULT_CONFIG) return current
+  try {
+    return loadLegacyKimiConfig(fs.readFileSync(LEGACY_KIMI_CONFIG, 'utf-8'), LEGACY_KIMI_CONFIG)
+  } catch {
+    return current
   }
 }
 
@@ -191,8 +304,8 @@ function aiStatus(options) {
     provider,
     baseUrl: cfg.baseUrl,
     model: cfg.model,
-    models: [cfg.model],
-    keyPreview: maskKey(cfg.apiKey),
+    models: cfg.models ?? [cfg.model],
+    keyPreview: cfg.credential === 'oauth' ? 'Kimi Code OAuth 登录' : maskKey(cfg.apiKey),
   }
 }
 
@@ -224,24 +337,29 @@ function clamp(value, min, max, fallback) {
 }
 
 async function kimiComplete(payload, cfg, conversation) {
+  const requested = typeof payload.model === 'string' && /^[A-Za-z0-9._-]+$/.test(payload.model) ? payload.model : ''
+  const model = requested || cfg.model
+  const openAi = cfg.protocol === 'openai'
+  const messages = payload.system
+    ? [{ role: openAi ? 'system' : 'user', content: payload.system }, ...conversation]
+    : conversation
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 180_000)
   try {
-    const res = await fetch(`${cfg.baseUrl}/v1/messages`, {
+    const res = await fetch(`${cfg.baseUrl}${openAi ? '/chat/completions' : '/v1/messages'}`, {
       method: 'POST',
       signal: controller.signal,
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': cfg.apiKey,
-        'anthropic-version': '2023-06-01',
-        ...cfg.headers,
-      },
-      body: JSON.stringify({
-        model: cfg.model,
-        max_tokens: clamp(payload.maxTokens, 256, 32768, 8192),
-        ...(payload.system ? { system: payload.system } : {}),
-        messages: conversation,
-      }),
+      headers: openAi
+        ? { 'content-type': 'application/json', authorization: `Bearer ${cfg.apiKey}`, ...cfg.headers }
+        : { 'content-type': 'application/json', 'x-api-key': cfg.apiKey, 'anthropic-version': '2023-06-01', ...cfg.headers },
+      body: JSON.stringify(openAi
+        ? { model, messages, max_tokens: clamp(payload.maxTokens, 256, 32768, 8192), stream: false }
+        : {
+            model,
+            max_tokens: clamp(payload.maxTokens, 256, 32768, 8192),
+            ...(payload.system ? { system: payload.system } : {}),
+            messages: conversation,
+          }),
     })
     if (!res.ok) {
       const body = await res.text().catch(() => '')
@@ -256,12 +374,14 @@ async function kimiComplete(payload, cfg, conversation) {
       return { ok: false, error: `Kimi 网关返回 ${res.status}${detail ? `：${detail}` : ''}` }
     }
     const data = await res.json()
-    const text = (Array.isArray(data.content) ? data.content : [])
-      .filter((b) => b && b.type === 'text')
-      .map((b) => b.text)
-      .join('')
-    if (!text) return { ok: false, error: 'Kimi 网关返回了空内容' }
-    return { ok: true, text, model: data.model || cfg.model, usage: data.usage ?? null }
+    const text = openAi
+      ? (typeof data?.choices?.[0]?.message?.content === 'string' ? data.choices[0].message.content : '')
+      : (Array.isArray(data.content) ? data.content : [])
+          .filter((b) => b && b.type === 'text')
+          .map((b) => b.text)
+          .join('')
+    if (!text.trim()) return { ok: false, error: 'Kimi 网关返回了空内容' }
+    return { ok: true, text, model: data.model || model, usage: data.usage ?? null }
   } catch (error) {
     if (error && error.name === 'AbortError') return { ok: false, error: 'Kimi 请求超时（180 秒）' }
     return { ok: false, error: `Kimi 网络错误：${String((error && error.message) || error).slice(0, 200)}` }

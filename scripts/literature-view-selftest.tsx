@@ -151,6 +151,7 @@ const noop = () => {}
 
 /** 表格需要的行动作（SSR 只渲染结构，不触发） */
 const testActions = { onOpenNote: noop, onReadPdf: noop, onOpenLocalPdf: noop, onOpenInZotero: noop, styleId: 'gb' as const }
+const testSelection = { selectedIds: new Set<string>(), filteredSelectedCount: 0, onToggle: noop, onToggleFiltered: noop }
 
 /** 用真实 hook 驱动工具栏 + 表格，断言「hook → 展示」的接线 */
 function QueryProbe({ notes, showTags }: { notes: Note[]; showTags: boolean }) {
@@ -167,6 +168,10 @@ function QueryProbe({ notes, showTags }: { notes: Note[]; showTags: boolean }) {
         onOpenDoi={noop}
         onOpenBib={noop}
         onOpenZotero={noop}
+        selectedCount={0}
+        downloading={false}
+        onDownloadSelected={noop}
+        onClearSelection={noop}
       />
       <LiteratureTable
         page={ctl.page}
@@ -175,7 +180,7 @@ function QueryProbe({ notes, showTags }: { notes: Note[]; showTags: boolean }) {
         onShowMore={ctl.showMore}
         onSort={ctl.toggleSort}
         sortMark={ctl.sortMark}
-        actions={testActions}
+        actions={testActions} selection={testSelection}
       />
     </>
   )
@@ -190,7 +195,7 @@ function tableOf(notes: Note[], showTags = false) {
       onShowMore={noop}
       onSort={noop}
       sortMark={() => ''}
-      actions={testActions}
+      actions={testActions} selection={testSelection}
     />,
   )
 }
@@ -665,14 +670,14 @@ async function main() {
           onShowMore={noop}
           onSort={noop}
           sortMark={() => ''}
-          actions={testActions}
+          actions={testActions} selection={testSelection}
         />,
       )
       assert.ok(noMatch.includes('没有匹配的文献'))
     })
     await check('整个视图 SSR：默认 150 行、标签列隐藏（浏览器端文案不依赖 window）', () => {
       const view = renderToStaticMarkup(
-        <LiteratureView notes={[...many, ...withPdf]} onOpenNote={noop} onReadPdf={noop} onImport={noop} onApplySync={noop} />,
+        <LiteratureView notes={[...many, ...withPdf]} onOpenNote={noop} onReadPdf={noop} onImport={noop} onApplySync={noop} onDownloadPdfs={noop} />,
       )
       const body = view.slice(view.indexOf('</thead>'))
       assert.equal((body.match(/<tr/g) ?? []).length, 151)

@@ -8,7 +8,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { useIsMobile } from '@/hooks/use-mobile'
-import { Download, FileUp, FolderSync, MoreVertical, RefreshCw, Save, Sparkles, Upload } from 'lucide-react'
+import { Download, FileUp, FolderSync, MoreVertical, RefreshCw, Save, Upload } from 'lucide-react'
 
 interface Props {
   onSaveToSyncFile: () => void
@@ -16,18 +16,16 @@ interface Props {
   onReloadFromJson: () => void
   onImportJson: (file: File) => void
   onImportMd: (files: File[]) => void
-  onOpenAi: () => void
   onExportJson: () => void
 }
 
-/** 顶栏右侧：全库备份/同步文件/导入导出与 AI 统筹入口（含两个隐藏的文件选择框） */
+/** 顶栏右侧：全库备份/同步文件/导入导出（含两个隐藏的文件选择框） */
 export function BackupTransferMenu({
   onSaveToSyncFile,
   onChooseSyncFile,
   onReloadFromJson,
   onImportJson,
   onImportMd,
-  onOpenAi,
   onExportJson,
 }: Props) {
   const fileRef = useRef<HTMLInputElement>(null)
@@ -48,7 +46,7 @@ export function BackupTransferMenu({
         {hiddenInputs}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button variant="outline" size="icon" className="h-11 w-11" title="备份 / 导入导出 / AI 统筹" aria-label="备份、导入导出与 AI">
+            <Button variant="outline" size="icon" className="h-11 w-11" title="备份 / 导入导出" aria-label="备份与导入导出">
               <MoreVertical className="h-4 w-4" />
             </Button>
           </DropdownMenuTrigger>
@@ -72,10 +70,6 @@ export function BackupTransferMenu({
             <DropdownMenuItem className="min-h-11" onSelect={onExportJson}>
               <Save className="mr-2 h-4 w-4" /> 导出备份（JSON）
             </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem className="min-h-11" onSelect={onOpenAi}>
-              <Sparkles className="mr-2 h-4 w-4 text-amber-500" /> AI 统筹
-            </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
@@ -83,7 +77,7 @@ export function BackupTransferMenu({
   }
 
   return (
-    <div className="ml-auto flex items-center gap-2">
+    <div className="ml-auto flex items-center gap-2" data-testid="backup-menu-desktop">
       {hiddenInputs}
       {/* 桌面：768–1279px 只留图标（title 里写全名），≥1280px 才显示文字，
           这样顶栏在平板上仍是一行，不会把页面撑宽 */}
@@ -101,9 +95,6 @@ export function BackupTransferMenu({
       </Button>
       <Button variant="outline" size="sm" onClick={() => mdRef.current?.click()} title="导入 .md（可多选，批量导入）">
         <FileUp className="h-3.5 w-3.5 xl:mr-1" /> <span className="hidden xl:inline">导入 .md</span>
-      </Button>
-      <Button variant="outline" size="sm" onClick={onOpenAi} title="调用本机 Kimi 模型网关，统筹整理笔记（改动需确认后落盘）">
-        <Sparkles className="h-3.5 w-3.5 text-amber-500 xl:mr-1" /> <span className="hidden xl:inline">AI 统筹</span>
       </Button>
       <Button variant="outline" size="sm" onClick={onExportJson} title="导出备份（JSON）">
         <Download className="h-3.5 w-3.5 xl:mr-1" /> <span className="hidden xl:inline">导出备份</span>

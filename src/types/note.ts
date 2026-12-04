@@ -12,6 +12,8 @@ export interface Note {
   content: string
   createdAt: number
   updatedAt: number
+  /** 由 AI 创建或改写正文；仅此时显示 AI 来源提示 */
+  aiGenerated?: boolean
   /** 文献元数据，仅 type === 'literature' 时有值 */
   literature?: LiteratureMeta
 }

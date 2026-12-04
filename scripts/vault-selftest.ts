@@ -57,6 +57,7 @@ function mk(title: string, extra: Partial<Note> = {}): Note {
     content: extra.content ?? '正文',
     createdAt,
     updatedAt: extra.updatedAt ?? createdAt + 1000,
+    ...(extra.aiGenerated ? { aiGenerated: true } : {}),
     ...(extra.literature ? { literature: extra.literature } : {}),
   }
 }
@@ -398,6 +399,14 @@ async function main() {
     assert.equal(back.note.literature, undefined)
     const names = assignFileNames([s], null, [])
     assert.equal(names.get('sum-1'), '汇总/每周文献汇总.md')
+  })
+  await check('AI 汇总来源字段 md 往返；手工汇总不写该字段', () => {
+    const manual = mk('手工汇总', { type: 'summary', grade: '' })
+    assert.ok(!toMarkdown(manual).includes('aiGenerated'))
+    assert.equal(parseNoteMarkdown(toMarkdown(manual), 'x').note.aiGenerated, undefined)
+    const generated = mk('AI 汇总', { type: 'summary', grade: '', aiGenerated: true })
+    assert.match(toMarkdown(generated), /^aiGenerated: true$/m)
+    assert.deepEqual(parseNoteMarkdown(toMarkdown(generated), 'x').note, generated)
   })
   await check('citekey 生成与撞名追加 b/c/d', async () => {
     const { makeCitekey } = await import('@/lib/citekey')

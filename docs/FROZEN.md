@@ -133,17 +133,21 @@ splitRow(line: string): string[]
 契约 = `window.knowledgeGraphDesktop` 的方法与 IPC 通道名，类型来源是 `src/types/desktop.d.ts`。
 校验脚本会交叉检查「d.ts 声明的必选方法 ↔ `electron/preload.cjs` 实际暴露」，两边不一致就失败。
 改契约 = 同时动 `preload.cjs` + `desktop.d.ts`（+ 主进程 handler）+ `frozen:update`。
+PDF 定位在 SQLite 锁库时也自动改走本机只读 API；桌面端与本机网页服务都等待异步回退完成后才打开或读取文件。全库书目同步不是单篇 PDF／标注操作的前置条件。
+
 主进程脚本里的其余实现（窗口管理、安全头、路径白名单）是黑箱：**排查问题时才读，功能开发只用上面的方法**。
 
 2026-10-23 新增只读方法 `readZoteroMarkup(dbPath, zoteroKey, zoteroKeys?)`（IPC `zotero:read-markup`，
 网页桥同名 action）：标注 → PDF 附件 → 书目的关联、子笔记、跳过计数。附件归属只由主进程/本机服务解析，
 页面不能传附件路径；查询失败会抛错，不会用空结果冒充成功。用法与 sidecar 格式见 [ZOTERO_MARKUP.md](ZOTERO_MARKUP.md)。
 
+2026-11-06 新增 `downloadPdf(url)`（IPC `pdf:download`，网页桥同名 action）：宿主进程从公网 HTTP/HTTPS 下载 PDF，可解析 DOI/出版方 HTML 中的 `citation_pdf_url` 与明确下载按钮；桌面版静态请求失败时用 `electron/pdfBrowserDownload.cjs` 的隐藏 Chromium 持久会话执行 JS 并在同会话下载。逐跳拒绝本机/内网重定向，限制 150 MB 并校验 PDF 文件头；自测在 `scripts/pdf-download-selftest.mjs`。
+
 2026-10-23 新增写入方法 `zoteroLocalApi(request)`（IPC `zotero:local-api`，网页桥同名 action），
-`action` 为 `status` / `authorize` / `write`：只连 `127.0.0.1:23119` 的 Zotero 10+ 本地写入 API，
-把本软件画的高亮**新建**成 annotation 条目（只增，不删改 Zotero 已有对象）。
+`action` 为 `status` / `authorize` / `write` / `read-notes` / `write-note`：只连 `127.0.0.1:23119` 的 Zotero 10+ 本地 API，
+把本软件画的高亮**新建**成 annotation 条目（只增，不删改已有标注），并可读取、创建、带对象版本更新条目笔记。
 本地密钥只缓存在宿主进程内存，渲染端拿不到；单次密钥失效（401）由调用方重新授权后重试一次。
-设计、坐标来源与限制见 [ZOTERO_MARKUP.md](ZOTERO_MARKUP.md) 第 7 节。
+设计、坐标来源、笔记冲突与限制见 [ZOTERO_MARKUP.md](ZOTERO_MARKUP.md) 第 7 节。
 
 ### note-store（契约冻结）
 
@@ -151,7 +155,8 @@ splitRow(line: string): string[]
 `NOTE_TYPE_META` / `GRADE_META` 常量，以及纯数据操作（`readCachedNotes` / `createNotesFrom` / `patchNotes` /
 `mergeNotesByTitle` / `sanitizeIncomingNotes` / `noteEdges` 等）。注意：锁的是**导出名**，接口字段的增删不被锁，
 但数据模型字段变动必须同步 `vaultFormat` 的读写（字段 = 能力，见 vault-gate）。
-守护测试 `test:use-notes` 用真实临时 vault 驱动真实 hook，行为回归覆盖这些纯函数。
+`Note.aiGenerated` 是汇总笔记的 AI 来源标记：AI 新建/正文改写时置 true，front matter 写 `aiGenerated: true`，
+旧客户端不得抹掉；手工汇总不写。守护测试 `test:use-notes` 用真实临时 vault 驱动真实 hook，行为回归覆盖这些纯函数。
 
 ### md-import（契约冻结）
 
@@ -197,6 +202,7 @@ Zotero 插件靠 uris 把引用映射回本机库条目并生成文献表，缺�
 契约 = `aiChat.ts`（`noteContextFor` 上下文装配：不附 / 当前笔记 / 当前笔记+双链反链、60k 截断；
 `trimChatHistory` 只留最近 20 条）与 `aiPrompts.ts`（任务模板与 `汇总:` 标签前缀）。
 **自由提问只读**——这里没有任何写盘路径。守护测试 `test:ai-chat`（14 项）。
+这是旧面板保留的冻结契约。2026-11-11 新研究助手仅复用提供方类型，检索、证据、存储与面板逻辑在未冻结的 `researchAssistant*.ts`、`ResearchAssistantPanel.tsx`，不改变本单元；2026-11-18 起这些助手入口也已从 GUI 撤下，但底层契约不变。
 
 ### capabilities（契约冻结）
 
@@ -266,3 +272,11 @@ Zotero 插件靠 uris 把引用映射回本机库条目并生成文献表，缺�
   环境变量 `OLLAMA_BASE_URL` 兜底）；`aiStatus` 探测 `/api/tags` 返回本机模型列表，
   `aiComplete` 走 `/api/chat` 并固定 `think: false`（qwen3 思考模型默认把 num_predict
   预算耗在思考链上、正文为空）。用于「研究追问」：生成追问只走本地，绝不出本机。
+- 2026-11-06：`note-store` / `vault-format` / `vault-gate` 增加汇总来源字段 `aiGenerated`，
+  AI 新建或改写汇总正文才打标，旧客户端写入门禁同步保护；`desktop-bridge` 的 Kimi 默认接入改为
+  现行 `$KIMI_CODE_HOME/config.toml` + OAuth + OpenAI 兼容协议（旧 openclaw 配置保留回退），新增
+  `test:ai-gateway` 8 项；编辑器 DOM 回归增加手工/AI 汇总提示条件。
+
+- 2026-11-24：`desktop-bridge` 的 `readZotero` / `readZoteroMarkup` 增加 SQLite 锁库时的本机只读 API 回退，
+  不再要求为全库或单篇标注同步退出 Zotero；Zotero 关闭时仍直读 SQLite。新增宿主内部 `zoteroApiReader.cjs`
+  与完整分页读取，页面桥的方法数、IPC 通道数及写入 action 均不变；只有原有写入 action 能修改 Zotero。

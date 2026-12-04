@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import html
 import json
 import os
@@ -40,6 +41,18 @@ CREATE_NEW_PROCESS_GROUP = 0x00000200
 APP_ID = "KnowledgeGraph.Portable.Launcher.1.2.7"
 
 
+def runtime_fingerprint(root_dir: Path) -> str:
+    files = [Path("electron") / name for name in sorted(p.name for p in (root_dir / "electron").glob("*.cjs"))]
+    files += [Path("scripts") / name for name in ["local-web.mjs", "local-bridge.js", "vault-write-guard.mjs", "pdf-match.mjs"]]
+    digest = hashlib.sha256()
+    for relative in sorted(files, key=lambda value: value.as_posix()):
+        digest.update(relative.as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update((root_dir / relative).read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 class QtLauncher(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -57,6 +70,7 @@ class QtLauncher(QMainWindow):
         self.closing = False
 
         self._resolve_runtime()
+        self.runtime_fingerprint = runtime_fingerprint(self.root_dir)
         self._read_port()
         self.log_path = self.root_dir / "data" / "temp" / "qt-web-server.log"
 
@@ -125,13 +139,18 @@ class QtLauncher(QMainWindow):
                     pass
 
     @staticmethod
-    def service_running(origin: str) -> bool:
+    def service_status(origin: str, fingerprint: str) -> str:
         try:
             with urllib.request.urlopen(origin + "/api/health", timeout=0.35) as response:
                 body = json.loads(response.read().decode("utf-8"))
-                return response.status == 200 and body.get("service") == "knowledge-graph-local"
+                if response.status != 200 or body.get("service") != "knowledge-graph-local":
+                    return "unavailable"
+                return "current" if body.get("backendFingerprint") == fingerprint else "stale"
         except Exception:
-            return False
+            return "unavailable"
+
+    def service_running(self, origin: str) -> bool:
+        return self.service_status(origin, self.runtime_fingerprint) == "current"
 
     def _prepare_log(self) -> None:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -160,8 +179,13 @@ class QtLauncher(QMainWindow):
     def start_service(self) -> None:
         if self.closing:
             return
-        if self.port and self.service_running(self.configured_url):
-            self.origin = self.configured_url
+        origin = self.origin or self.configured_url
+        state = self.service_status(origin, self.runtime_fingerprint) if self.origin or self.port else "unavailable"
+        if state == "stale":
+            self._show_error("检测到旧版本或其他目录的本地服务仍在运行。为避免使用旧后端，本次没有连接。请先保存笔记，再运行随附的停止脚本，最后重新启动。")
+            return
+        if state == "current":
+            self.origin = origin
             self.statusBar().showMessage("正在连接已运行的本地服务…")
             self.view.load(QUrl(self.origin))
             return

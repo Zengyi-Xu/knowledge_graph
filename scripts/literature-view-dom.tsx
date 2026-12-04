@@ -2,15 +2,17 @@
  * 文献表真实 DOM 交互自测（在无头 Chrome 里跑，页面自带探针脚本）。
  *
  * 覆盖 node 层测不到的交互：单击 PDF 徽标**立即**触发（不是 220ms 延迟）、「显示更多」真的加 150 行、
- * 筛选变化把分页退回首页、标签列切换、Zotero 同步对话框「读取 → 预览 → 应用」全流程。
+ * 筛选变化把分页退回首页、标签列切换、Zotero 同步对话框「读取 → 预览 → 应用」全流程，
+ * 以及无本机 PDF 的文献通过真实组件同步单篇标注与子笔记。
  *
  * 依赖全部打桩（window.knowledgeGraphDesktop 是假的），不读真实 vault / 真实 Zotero 库。
  * 结果写进 <pre id="report">，由 scripts/lit-view-dom-test.mjs 用 chrome --dump-dom 取回。
  */
 import { createRoot } from 'react-dom/client'
 import { LiteratureView } from '@/components/LiteratureView'
+import { LiteratureAttachments } from '@/components/LiteratureAttachments'
 import type { Note } from '@/types/note'
-import type { ZoteroSyncUpdate } from '@/lib/zoteroSync'
+import type { ZoteroImportPlan } from '@/lib/zoteroImport'
 
 // ---------- fixture ----------
 
@@ -63,6 +65,7 @@ const SYNC_NOTES: Note[] = [
 // ---------- 打桩的桌面桥 ----------
 
 const calls: string[] = []
+const attachmentFiles = new Map<string, Uint8Array>()
 
 const fakeBridge = {
   // 能力检测只看客观信号（桥上的方法在不在 + 这台机器是不是宿主）：
@@ -119,11 +122,35 @@ const fakeBridge = {
     calls.push(`readZoteroPdf:${zoteroKey}`)
     return { data: new Uint8Array([1, 2, 3]), name: `${zoteroKey}.pdf`, path: `D:/fake/${zoteroKey}.pdf` }
   },
+  readAttachment: async (_dir: string, rel: string) => attachmentFiles.get(rel) ?? null,
+  writeAttachment: async (_dir: string, rel: string, data: Uint8Array) => {
+    calls.push(`writeAttachment:${rel}`)
+    attachmentFiles.set(rel, new Uint8Array(data))
+  },
+  readZoteroMarkup: async (_dbPath: string, zoteroKey: string) => {
+    calls.push(`readZoteroMarkup:${zoteroKey}`)
+    const attachment = {
+      key: 'ATTACH01', parentKey: 'PARENT01', path: 'D:/fake/missing.pdf', fileName: 'missing.pdf', exists: false, primary: true,
+    }
+    return {
+      parentKeys: ['PARENT01'], attachment, attachments: [attachment],
+      annotations: [{
+        key: 'ANNKEY01', parentKey: 'PARENT01', attachmentKey: attachment.key, attachmentPath: attachment.path,
+        type: 'highlight', text: '无 PDF 高亮', comment: '', color: '#ffd400', pageIndex: 0, pageLabel: '1',
+        rects: [[0, 0, 10, 10]], status: 'ok', dateAdded: '2025-02-10T00:00:00Z', dateModified: '2025-02-10T00:00:00Z',
+      }],
+      notes: [{
+        key: 'NOTEKEY1', parentKey: 'PARENT01', html: '<p>无 PDF 子笔记</p>',
+        dateAdded: '2025-02-10T00:00:00Z', dateModified: '2025-02-10T00:00:00Z',
+      }],
+      skipped: { unsupportedType: 0, missingText: 0, invalidPosition: 0, otherAttachment: 0 },
+    }
+  },
 }
 
 window.knowledgeGraphDesktop = fakeBridge as unknown as NonNullable<typeof window.knowledgeGraphDesktop>
 
-let applied: ZoteroSyncUpdate[] | null = null
+let applied: ZoteroImportPlan | null = null
 let openedNote = ''
 
 // ---------- 探针 ----------
@@ -174,7 +201,7 @@ async function probe() {
 
   // --- 单击标题打开笔记（默认年份倒序 → 第一篇是 2024 年里最先建的那条 n24） ---
   calls.length = 0
-  const firstTitle = dataRows()[0].querySelector('[data-slot="table-cell"]')!
+  const firstTitle = dataRows()[0].querySelectorAll('[data-slot="table-cell"]')[1]!
   click(firstTitle)
   ok('单击标题行打开对应的那篇笔记', openedNote === 'n24', `实际 ${openedNote || '(没触发)'}`)
   ok('打开笔记走 onOpenNote 回调（表格不自己跳转）', calls.includes('openNote:n24'), calls.join(','))
@@ -186,6 +213,32 @@ async function probe() {
   click(zoteroOpen)
   await tick()
   ok('它调用 selectZoteroItem 定位条目', calls.some((c) => c.startsWith('selectZoteroItem:BBBB2222')), calls.join(','))
+
+  // --- 多选 + 工具栏批量下载 ---
+  const downloadZero = byText<HTMLButtonElement>('button', '下载文献')
+  ok('未勾选时下载按钮可见但不可用', Boolean(downloadZero?.disabled))
+  click(q('[data-lit-select="n24"]'))
+  await tick()
+  ok('勾选一篇后工具栏显示数量', Boolean(byText('button', '下载文献（1）')))
+  ok('点击复选框只选择、不打开笔记', openedNote === 'n24' && calls.filter((call) => call.startsWith('openNote:')).length === 0, calls.join(','))
+  const batchSearch = q<HTMLInputElement>('input[placeholder="搜索标题 / 作者 / 期刊 / 分类 / 标签"]')!
+  typeInto(batchSearch, 'Paper 00')
+  await tick()
+  click(q('[data-testid="select-filtered-literature"]'))
+  await tick()
+  ok('表头全选当前筛选结果，并保留另一筛选下的选择', Boolean(byText('button', '下载文献（11）')))
+  typeInto(batchSearch, '')
+  await tick()
+  click(byText('button', '下载文献（11）'))
+  await tick(10)
+  ok('下载期间按钮禁用，避免重复提交', byText<HTMLButtonElement>('button', '正在下载…')?.disabled === true)
+  await tick(150)
+  const batchCall = calls.find((call) => call.startsWith('downloadPdfs:'))
+  ok('下载回调收到跨筛选的全部 11 篇（不只当前页）', batchCall?.split(':')[1].split(',').length === 11, batchCall ?? '(未调用)')
+  ok('批量任务结束后恢复下载按钮', Boolean(byText('button', '下载文献（11）')))
+  click(byText('button', '清除选择'))
+  await tick()
+  ok('清除选择只清空勾选并重新禁用下载', byText<HTMLButtonElement>('button', '下载文献')?.disabled === true)
 
   // --- 标签列切换 ---
   click(byText('button', '标签列'))
@@ -277,24 +330,64 @@ async function probe() {
     return
   }
   ok('对话框里有「读取并预览」', Boolean(byText('[role="dialog"] button', '读取并预览')))
+  ok('全库同步不再要求退出 Zotero', (dialog.textContent ?? '').includes('无需退出 Zotero') && !(dialog.textContent ?? '').includes('请先把 Zotero 完全退出'))
   const dbInput = q<HTMLInputElement>('[role="dialog"] input')!
   ok('库路径默认取运行环境给的路径', dbInput.value === 'D:/fake/zotero.sqlite', dbInput.value)
   click(byText('[role="dialog"] button', '读取并预览'))
   await tick(160)
   ok('点「读取并预览」按路径只读打开库（路径已 trim）', calls.includes('readZotero:D:/fake/zotero.sqlite'), calls.join(','))
   const dialogText = dialog.textContent ?? ''
-  ok('预览显示匹配篇数', dialogText.includes('匹配到 1 篇文献笔记'), dialogText.slice(0, 120))
-  ok('预览显示「1 篇需要更新」', dialogText.includes('1 篇需要更新分类或标签'))
-  ok('预览显示未匹配条目数（不会创建）', dialogText.includes('1 条带题名的条目在本库没有对应笔记'))
-  ok('预览列出要改的分类与新增标签', dialogText.includes('分类 → 硅光/调制器') && dialogText.includes('+标签 #期刊:Nature Photonics'))
-  const applyButton = byText<HTMLButtonElement>('[role="dialog"] button', '应用 1 条更新')
-  ok('「应用 1 条更新」按钮可用', Boolean(applyButton) && !applyButton!.disabled)
+  ok('预览显示 Zotero 书目数', dialogText.includes('读取到 2 条 Zotero 书目'), dialogText.slice(0, 160))
+  ok('预览分别显示新建与更新数量', dialogText.includes('新建 1 篇') && dialogText.includes('更新 1 篇'))
+  ok('预览列出新建条目', dialogText.includes('＋新建'))
+  ok('默认开启自动 PDF 下载', q<HTMLInputElement>('[role="dialog"] input[type="checkbox"]')!.checked)
+  ok('预览明确不批量同步 Zotero 标注', dialogText.includes('此处不批量同步 Zotero 标注'))
+  const pdfToggle = q<HTMLInputElement>('[role="dialog"] input[type="checkbox"]')!
+  click(pdfToggle)
+  await tick()
+  ok('可以只同步书目信息与分类、不下载 PDF', !pdfToggle.checked && (dialog.textContent ?? '').includes('关闭后只同步书目信息与分类'))
+  const applyButton = byText<HTMLButtonElement>('[role="dialog"] button', '应用同步（2 篇）')
+  ok('「应用同步（2 篇）」按钮可用', Boolean(applyButton) && !applyButton!.disabled)
   click(applyButton)
   await tick(120)
-  ok('应用后把更新交给调用方（不自己写库）', applied?.length === 1, `实际 ${applied?.length ?? 0}`)
+  ok('应用后把完整计划交给调用方（不自己写库）', applied?.createdIds.length === 1 && applied.updatedIds.length === 1)
+  ok('关闭下载后仍同步完整文献计划', calls.includes('applySync:1:1:false'), calls.join(','))
   ok('应用后对话框关闭', !q('[role="dialog"]'))
-  ok('更新内容带 Zotero key 与 PDF 计数', applied?.[0]?.zoteroKey === 'DDDD4444' && applied[0].zoteroAvailablePdfCount === 1)
+  const updated = applied?.notes.find((note) => note.id === applied.updatedIds[0])
+  ok('更新内容带 Zotero key 与 PDF 计数', updated?.literature?.zoteroKey === 'DDDD4444' && updated.literature.zoteroAvailablePdfCount === 1)
+  click(byText('button', '同步 Zotero 分类'))
+  await tick(120)
+  click(byText('[role="dialog"] button', '读取并预览'))
+  await tick(160)
+  ok('重新打开同步窗口记住不下载 PDF 的选择', q<HTMLInputElement>('[role="dialog"] input[type="checkbox"]')?.checked === false)
+  await probeNoPdfMarkup()
 }
+
+async function probeNoPdfMarkup() {
+  localStorage.setItem('kg-vault-dir-v1', 'D:/fake/vault')
+  const note = litNote('no-pdf', '没有本机 PDF 的文献', {
+    zoteroKey: 'PARENT01', zoteroKeys: ['PARENT01'], zoteroPdfCount: 0, zoteroAvailablePdfCount: 0,
+  })
+  let changes = 0
+  root.render(<LiteratureAttachments note={note} onChange={() => { changes++ }} />)
+  await tick(160)
+  const expand = q<HTMLButtonElement>('[data-testid="zotero-markup"] button[aria-label="展开 Zotero 标注"]')
+  ok('无 PDF 标注默认折叠，先展开再操作', Boolean(expand) && !q('[data-testid="zotero-markup"]')?.textContent?.includes('同步本篇标注'))
+  click(expand)
+  await tick(30)
+  const sync = byText<HTMLButtonElement>('[data-testid="zotero-markup"] button', '同步本篇标注')
+  ok('无本机 PDF 的文献也能使用单篇同步入口', Boolean(sync) && !sync.disabled, q('[data-testid="zotero-markup"]')?.textContent ?? '')
+  const pdfReads = calls.filter((call) => call.startsWith('readZoteroPdf:')).length
+  click(sync)
+  await tick(200)
+  ok('组件只读取标注并写 sidecar，不读取或下载 PDF', calls.includes('readZoteroMarkup:PARENT01')
+    && calls.filter((call) => call.startsWith('readZoteroPdf:')).length === pdfReads
+    && attachmentFiles.size > 0 && [...attachmentFiles.keys()].every((name) => name.endsWith('.zotero.json')), calls.join(','))
+  ok('无 PDF 时也显示同步后的标注与子笔记', (document.body.textContent ?? '').includes('无 PDF 高亮') && (document.body.textContent ?? '').includes('无 PDF 子笔记'))
+  ok('同步标注不会自动修改笔记正文', changes === 0)
+}
+
+const root = createRoot(document.getElementById('root')!)
 
 void probe()
   .catch((error) => lines.push(`FAIL 探针异常：${error instanceof Error ? error.message : String(error)}`))
@@ -306,7 +399,7 @@ void probe()
     document.body.appendChild(pre)
   })
 
-createRoot(document.getElementById('root')!).render(
+root.render(
   <LiteratureView
     notes={SYNC_NOTES}
     onOpenNote={(id) => {
@@ -315,9 +408,13 @@ createRoot(document.getElementById('root')!).render(
     }}
     onReadPdf={(id) => calls.push(`readPdf:${id}`)}
     onImport={(items) => calls.push(`import:${items.length}`)}
-    onApplySync={(updates) => {
-      applied = updates
-      calls.push(`applySync:${updates.length}`)
+    onApplySync={(plan, downloadPdfs) => {
+      applied = plan
+      calls.push(`applySync:${plan.createdIds.length}:${plan.updatedIds.length}:${downloadPdfs}`)
+    }}
+    onDownloadPdfs={async (selected) => {
+      await tick(80)
+      calls.push(`downloadPdfs:${selected.map((note) => note.id).join(',')}`)
     }}
   />,
 )

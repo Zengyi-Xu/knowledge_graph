@@ -65,8 +65,9 @@ updated: 2026-10-08T17:10:12.478Z
 | `format` | 固定 `kaust-kg-note`，用来识别「这是本应用的笔记」（历史标识，保持不变以免旧 vault 被当成外来文件） |
 | `id` | 稳定标识；改名、改内容都不变，图谱连线靠标题，同步合并靠它 |
 | `title` | 笔记标题，也是文件名来源（两者可以不同，见下） |
-| `type` | `person` / `task` / `skill` / `question` / `literature` / `other` |
+| `type` | `person` / `task` / `skill` / `question` / `literature` / `summary` / `other` |
 | `grade` | 仅人物笔记用：`pi` / `postdoc` / `phd` / `master` / `undergrad` / `engineer` / `staff` |
+| `aiGenerated` | 仅 AI 创建或改写正文的汇总笔记写 `true`；手工汇总不写此字段，也不显示 AI 来源提示 |
 | `tags` | 字符串数组；`功能:xxx` 这类带冒号的标签整套照原样保留 |
 | `created` / `updated` | ISO 时间，精确到毫秒 |
 
@@ -128,10 +129,11 @@ literature 笔记照常可读（解析端用空值补齐）。同步 JSON 里 `l
 <vault>/
   attachments/
     <附件id>.pdf                 ← PDF 二进制（应用内用 PDF.js 渲染，不放宽 md sanitizer）
-    <附件id>.annotations.json    ← 划词标注（JSON）
+    <附件id>.annotations.json    ← 划词高亮（JSON）
+    <附件id>.quotes.json         ← 引用区原文（JSON，与高亮独立）
 ```
 
-frontmatter 的 `attachments: ["<id>"]` 只记 id；删除附件会连同标注 JSON 一起删除。
+frontmatter 的 `attachments: ["<id>"]` 只记 id；删除附件会连同高亮与引用 JSON 一起删除。
 附件读写只能落在 `attachments/` 内的一层文件名（`^attachments/[^/]+$`，主进程白名单 +
 `normalizeRel`/`resolveInside` 双重校验），渲染进程不直接碰磁盘。
 
@@ -154,6 +156,26 @@ frontmatter 的 `attachments: ["<id>"]` 只记 id；删除附件会连同标注 
 
 锚定策略：重新打开时先按 `exact` 匹配；匹配不到再用 `prefix`+`suffix` 模糊找回；
 都找不到就标记为失效（UI 不渲染，但数据保留在 JSON 里不丢）。
+
+全屏阅读工作台的「引用区」使用独立 sidecar，普通划选与高亮开关无关，也不进入 Zotero 回写计划：
+
+```json
+{
+  "format": "kaust-kg-pdf-quotes",
+  "version": 1,
+  "fileName": "原始文件名.pdf",
+  "items": [
+    {
+      "id": "…", "page": 3,
+      "anchor": { "exact": "选中的原文", "prefix": "前文≤40字", "suffix": "后文≤40字" },
+      "createdAt": 1728600000000
+    }
+  ]
+}
+```
+
+新引用排在 `items` 前面。界面逐条/全部复制只取 `anchor.exact`，不会自动追加进笔记正文；删除引用只改这个文件。
+写入约 350ms 防抖，关闭工作台或切换 PDF 时立即冲刷待写数据。旧 PDF 没有这个文件时按空引用区处理。
 
 ## meta.json
 

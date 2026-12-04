@@ -21,7 +21,6 @@ import {
 } from 'lucide-react'
 import type { Note } from '@/types/note'
 import type { VaultStatus } from '@/hooks/useNotes'
-import type { ZoteroSyncUpdate } from '@/lib/zoteroSync'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -62,7 +61,7 @@ interface Props {
   onImportJson: (file: File) => void
   onImportMd: (files: File[]) => void
   notes: Note[]
-  onApplySync: (updates: ZoteroSyncUpdate[]) => void
+  onApplySync: (plan: import('@/lib/zoteroImport').ZoteroImportPlan, downloadPdfs: boolean) => void | Promise<void>
 }
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
@@ -82,7 +81,7 @@ export function AdvancedDialog(props: Props) {
   /** 每次打开时同步最新设置（文献视图 / 首次启动向导都可能改过） */
   const [zoteroDb, setZoteroDb] = useState(() => {
     try {
-      return readSetting(ZOTERO_DB_KEY) || desktop?.defaultZoteroDb || ''
+      return desktop?.isLocalWeb ? desktop.defaultZoteroDb || '' : readSetting(ZOTERO_DB_KEY) || desktop?.defaultZoteroDb || ''
     } catch {
       return desktop?.defaultZoteroDb || ''
     }
@@ -93,7 +92,7 @@ export function AdvancedDialog(props: Props) {
     if (!props.open) return
     const latest = (() => {
       try {
-        return readSetting(ZOTERO_DB_KEY) || desktop?.defaultZoteroDb || ''
+        return desktop?.isLocalWeb ? desktop.defaultZoteroDb || '' : readSetting(ZOTERO_DB_KEY) || desktop?.defaultZoteroDb || ''
       } catch {
         return desktop?.defaultZoteroDb || ''
       }
@@ -235,8 +234,8 @@ export function AdvancedDialog(props: Props) {
                 setZoteroDb(v)
                 writeSetting(ZOTERO_DB_KEY, v)
               }}
-              onApply={(updates) => {
-                props.onApplySync(updates)
+              onApply={async (plan, downloadPdfs) => {
+                await props.onApplySync(plan, downloadPdfs)
                 props.onClose()
               }}
             />

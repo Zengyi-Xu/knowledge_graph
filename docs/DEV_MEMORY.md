@@ -50,8 +50,10 @@
   —— 打印每个簇的名字/规模/代表词/样例标题/内聚度与 `lift`（簇内点对相似度 ÷ 全局平均），用来调参和验收；
   算法本身在 `src/lib/litCluster.ts`，图谱与脚本共用同一份。
 
-两个同步入口的分工：界面「同步 Zotero 分类」= 只更新已有笔记的 collections/标签/key/PDF 状态，不新建；
-命令行 `zotero:sync` = 全量扫（可新建）；`dedupe:vault` = 合并重复。三者规则必须一致（都走 `src/lib/zoteroMeta.ts` / `zoteroImport.ts` 的公共规则）。
+两个同步入口的分工：界面「同步 Zotero 分类」= 全量更新已有笔记、可新建缺失文献，并可选择为无本机 PDF 的条目下载可访问全文；
+命令行 `zotero:sync` = 全量扫（可新建，不联网下载 PDF）；`dedupe:vault` = 合并重复。三者匹配/合并规则必须一致（都走 `src/lib/zoteroMeta.ts` / `zoteroImport.ts`）。
+DOI/arXiv 导入、界面同步与文献表多选下载共用 `src/lib/openAccessPdf.ts`：桌面/本地网页端优先打开 DOI 出版方页面，利用本机网络权限并识别 `citation_pdf_url`、PDF link 或明确的下载按钮；失败再查 OpenAlex OA 地址，arXiv 可直接取 PDF。没有 DOI 时按题名查 OpenAlex，只接受规范化题名完全一致、双方都有年份时年份也一致的候选，不能拿相似标题碰运气。静态请求失败时桌面版经 `electron/pdfBrowserDownload.cjs` 用隐藏 Chromium + `persist:pdf-browser` 会话执行 JS、提取链接并在同会话下载（与 Zotero Connector 同类逻辑，不共享 Chrome Cookie）；本地网页端仍用静态请求。宿主下载在 `electron/pdfDownload.cjs`（公网地址、逐跳重定向校验、150 MB、PDF 文件头），保存走 `addPdfDataToVault`。明确不支持下载、需登录/购买或无入口的页面不存成 PDF；Zotero 已有本机 PDF 直接读，不复制到 vault。
+文献表复选框支持跨筛选保留选择，表头全选作用于当前筛选的全部结果（不只已渲染的 150 行）；`src/lib/literaturePdfDownload.ts` 以 3 路并发逐篇下载、去重并跳过已有 PDF，下载或保存失败不中断整批，只有附件保存并关联笔记成功才计为已下载。工具栏下载期间禁止重复提交，结束后汇总成功 / 已有 / 未找到 / 无来源 / 失败。回归 `npm run test:pdf-download`、`test:lit`、`test:lit-view`、`test:lit-dom`。
 
 ## 文献数据模型（不变量，2026-10-13 修复后）
 
@@ -76,13 +78,15 @@
    `pdfCell`（PDF 徽标判定）、`LiteratureToolbar` / `LiteratureTable`（工具栏与表格）、`DoiImportDialog` / `BibImportDialog` / `ZoteroSyncDialog`（弹窗，对话框流程在 `zoteroSyncFlow`）。
    改规则改纯模块，别把分支写回组件；回归用 `npm run test:lit-view`（纯逻辑 + SSR）与 `npm run test:lit-dom`（无头 Chrome 真实点击）。
 7. PDF 打开链（优先级）：`literature.localPdf`（pdf:link 写入的绝对路径，只记路径不复制文件）→ Zotero `zoteroKeys`（多 key 回退）→ **按标题兜底匹配**（`scripts/pdf-match.mjs`：`localPdf`/Zotero 都没命中时，本机服务在 `--pdf-root` 目录里按文件名保守匹配，命中只在内存里用；详情页可点「记到这篇笔记」才写 `localPdf`）→ 都没有时「在 Zotero 打开」用 `zotero://select/library/items/<key>` 定位条目。
-   网页端打开 localPdf 必须落在 `--pdf-root` 授权目录（`启动网页端.cmd` 已带常用目录）；桌面版走 `file:open-external`（只接受存在的 `.pdf` 绝对路径）。
+   网页端打开 localPdf 必须落在 `--pdf-root` 授权目录（唯一入口 `启动网页端.pyw` 已带常用目录）；桌面版走 `file:open-external`（只接受存在的 `.pdf` 绝对路径）。
    **任何写盘路径都必须认识 front matter 字段**：老构建/老页面回写会静默丢掉它不认识的字段（2026-10-13 一次、2026-10-16 又一次——后者一次抹掉 1792 篇）；改字段后要同步 `vaultFormat` 读写 + 让用户强刷网页端。
-8. **写入门禁（已接线，2026-10-15；2026-10-16 补服务端层）**：`src/lib/vaultGate.ts`（冻结单元 `vault-gate`）+ `npm run test:vault-gate`（43 项）
+8. **写入门禁（已接线，2026-10-15；2026-10-16 补服务端层；2026-11-09 修复 UI 判定）**：`src/lib/vaultGate.ts`（冻结单元 `vault-gate`）+ `npm run test:vault-gate`
    —— 声明 `formatVersion` / `minimumWriterVersion` / `requiredCapabilities` 超出本客户端能力就只读：单篇只读的笔记不写、
    不删、不改名，meta 声明超限则整库停写；回写必须保留不认识的 front matter 字段；批量入口删除数 0、未纳管 md 不动、
    索引里读不到就中止；主进程落盘前再查一次声明。**加字段 = 加能力**（`CAPABILITY_FIELDS`），带新字段的笔记才会被打标
-   （策略 B：普通笔记逐字节不变、升级零重写）。设计与已知缺口见 `docs/VAULT_WRITE_GATE.md`。
+   （策略 B：普通笔记逐字节不变、升级零重写）。UI 从 `writtenRef + metaRef` 的磁盘原文算只读范围，只在装载批次/外部改动时重算；
+   `useNotes` 操作层也拦截修改、删除和批量覆盖，不能只靠按钮 disabled。`test:use-notes` 覆盖单篇与整库只读、普通笔记仍可保存。
+   设计与已知缺口见 `docs/VAULT_WRITE_GATE.md`。
    **2026-10-16 补的服务端层（`scripts/vault-write-guard.mjs`，`scripts/local-web.mjs` 的 `vault:write` 里）**：客户端门禁只约束
    「认得出声明」的写入方，一个**认得出声明却复现不出字段**的旧页面照样能过。服务端改为比对「新文本里字段还在不在」：
    声明了 `requiredCapabilities` 的笔记丢了这些字段（或声明行本身、或把值清空）就**整批拒绝**并在界面报错；
@@ -91,10 +95,19 @@
    pdf.js 6 的契约有三处容易踩，少一处就会出现「整页文字重影」（2026-10-15 修过）：容器必须带 `textLayer` 类（pdf.js 不自己加）、
    必须引入 textLayer 的最小样式（`pdfTextLayer.css`，`color: transparent` + 绝对定位）、缩放变量是 `--total-scale-factor`
    （= CSS 缩放比；旧名 `--scale-factor` 不再被读取），且传给 `TextLayer` 的 viewport 要用 CSS 尺寸的那份（DPR 由 pdf.js 内部再乘）。
+   划选时 `::selection` 必须继续透明，否则 textLayer 与 canvas 重字会显得字高突变；`::selection` 与 `::-moz-selection` 必须拆成
+   两条规则，Chromium 会把含未知 `::-moz-selection` 的合并规则整条丢弃（2026-11-06 修）。
    另有三个「会整页白屏 / 静默坏掉」的坑（2026-10-15 修）：`getDocument({ data })` 会把 `data.buffer` **转移**给 worker
    （原 Uint8Array 立即失效 —— 传会话缓存的字节必须 `new Uint8Array(data)` 复制一份）；`PDFDocumentProxy` 没有 `destroy()`，
    销毁要走 `getDocument()` 返回的 loading task；`focusAnnotationId` 必须归一成 `null`（没传时是 `undefined`，
    与 `prevFocusId` 的 `null` 恒不相等 → 渲染期 setState 死循环 → React 「Too many re-renders」白屏）。
+   Qt WebEngine 140 没有 `Map/WeakMap.prototype.getOrInsert[Computed]`：PDF.js 6 现代构建会在部分页面报
+   `this[#e].getOrInsertComputed is not a function`（2026-11-11 用 Niu 等人的 11 页论文复现）。阅读器和快照先引入
+   `src/lib/mapUpsert.ts` 补齐主线程缺失的 Map/WeakMap upsert，再用 `pdfjs-dist/legacy/build/pdf.worker.min.mjs`
+   让 worker 自带完整兼容层；两者缺一不可。全套 legacy 主线程包会超 PDF 场景体积预算，不能只换它了事。
+   回归：先 `npm run budget:report` 刷新 chunk 名，再 `npm run test:bundle-scenarios`（同时模拟主线程与 worker 缺失新 API，
+   断言 canvas 非空、文字层存在）。可用 `KG_PDF_SAMPLE=<本机PDF路径> npm run test:bundle-scenarios -- --only=pdf`
+   只读验证指定文件；样本复制进隔离临时 vault，不改真实库。
 10. **详情页的「外部 PDF」（2026-10-15）**：文献笔记的 PDF 常常不在 vault 里（`localPdf` 或 Zotero 库），
     附件列表只管 `attachments`（应用内导入的），所以详情页附件区额外渲染一条「本地 PDF / Zotero PDF」条目：
     快照（第一页）+ 点击就地阅读；操作按钮一律独立成与「添加文件」并列的 `Button`
@@ -104,10 +117,18 @@
     字节按来源缓存（`loadPdfSourceCached` / `cachedPdfSource`，同一份 PDF 不重复跨桥读），
     快照组件 `src/components/PdfSnapshot.tsx` 必须懒加载**并且只在这份 PDF 已读过时才挂载**——
     打开笔记就挂载会把 pdfjs（1MB）拉进编辑路径，`test:bundle-scenarios` 的 `preview/edit` 场景会直接判失败。
+    元信息区的「本地 PDF」按钮在桌面端仍调用系统阅读器；本机网页端只有附件读取、没有 `openAttachmentExternal`
+    时必须回退到 `onReadPdf` 应用内全屏阅读，不能只凭 `attachmentsSupported()` 就调用系统打开（回归：`test:note-editor-dom`）。
 11. **内嵌 PDF 面板的布局（2026-10-15）**：`src/lib/inlinePdfPanel.ts` 是模块级小状态（不使用 Provider，
     避免给 App 的整段布局重排缩进）：面板上报「展开与否」，布局注册挂载点，`LiteratureAttachments`
     用 `createPortal` 把面板投进那一列。并列视图三列都按比例分（图谱 26% / 详情+正文 34% / 面板 40%），
-    不外溢、窗口变窄一起缩。图谱圆点的屏幕尺寸乘一个列宽系数 `uiScale = clamp(width/900, 0.72, 1)`
+    不外溢、窗口变窄一起缩。**单栏 flow 详情页的滚动（2026-11-03，用户反馈「笔记+PDF 区域太低」）**：
+    文献笔记 root 用 `min-h-full`（普通笔记保持 `h-full`——flex-1 链失去确定高度会让 wysiwyg 内部滚动失效，
+    wysiwyg-e2e「工具栏吸顶」回归必挂），整页随外层容器滚；**标题行单行 sticky**（多行叠放曾出缝隙，
+    note-editor-dom 回归 #7），元信息（标签/文献信息/附件/Zotero 标注）滚走；「笔记+PDF」就地行
+    高度 = 滚动容器 − 标题行（NoteEditor 测好后经 `panelRowHeight` 传入，ResizeObserver 跟随窗口），
+    滚到该行顶到标题下沿时页面自然停住（滚不动为止），之后滚轮在各面板内部生效。就地面板 **PDF 在左、
+    笔记在右**（55/45，用户要求）；portal/固定布局（手机）的相对位置不变。图谱圆点的屏幕尺寸乘一个列宽系数 `uiScale = clamp(width/900, 0.72, 1)`
     （`GraphView.tsx`，与 `1/zoom` 一起写进节点组的 `scale()`，所以圆点不随视野缩放变大变小）：窄列里标签会互相压住，
     必须随列宽缩小；宽列不放大。边的线宽仍按 `1/zoom` 保持屏幕粗细。
     **标签字号随视野缩放**（组内再乘一次 `labelZoom = clamp(zoom, 0.8, 2)`，把组上的 `1/zoom` 抵消回来）：
@@ -172,6 +193,8 @@
       固定 100% 视野会把外圈簇节点挤出可视区 —— 那时它**连点都点不到**（实测踩过）。
       另：`pointer-events-none` 必须写在左右两个工具栏容器上（子控件 `pointer-events-auto`），
       否则那两个透明矩形会把落在下面的节点点击整块吃掉（一起踩过）。
+      浮层不要加 `backdrop-blur`：滚轮缩放持续重绘 SVG 时，实时背景滤镜会让桌面内嵌浏览器的浮层合成闪烁；
+      保留原背景色与阴影即可。`test:mobile` 的 graph 步骤检查计算样式、滚轮缩放和控件 DOM 实例稳定性。
       进簇后视野常 < 80% ⇒ 「大节点优先」接管，只标连接数前 10 篇（放大即恢复），这是预期行为。
     - 聚类只为**筛选后**的文献计算（簇上写的篇数必须和进去看到的篇数一致），代价 ~0.2s/次（1896 篇、4 次重启）；
       簇视图下话题边只对当前这一簇的文献构建（其余不渲染，建了也是白算），顺带省掉一次 O(n²)。
@@ -198,6 +221,15 @@
     半透明色块会把正文冲淡成灰（看着像没渲染清楚）；multiply 才是「荧光笔垫在文字下面」：白底染色、黑字仍是黑字。
     **同一条高亮要画成一条 SVG path 并集**（2026-10-21 改）：相邻文本行的 ±1px 补偿重叠若逐个矩形画，
     multiply 会在接缝处叠出深色横带；同一条 `<path>` 里 nonzero 填充只着色一次。搜索命中仍是逐个 div 描边，不走并集。
+    **划选过程也走 SVG 预览**（2026-11-06）：原生 `::selection` 的文字和背景都透明，`selectionchange` 用 rAF 节流实时更新；
+    行框与行中心统一用文本 `Range` 测量并缓存，色块高度扩到相邻行距（上限 1.75 倍行框，避免吃段落间距）。
+    **2026-11-18 改为即时划词**：工具栏「划词高亮」每次打开默认关闭，必须手动开启；五色选择本机记忆。开启后松手即创建高亮，不再弹选区色板。
+    关闭高亮时保留原生 Selection 便于 Ctrl+C。全屏阅读工作台无论开关都把每次划选原文记入右侧独立「引用区」，引用区与 compact Zotero 标注面板默认折叠、点标题展开。
+    可逐条/全部复制、删除误录，再手动粘贴到正文；不自动改笔记。引用另存 `<storeId>.quotes.json`，350ms 防抖并在关闭时冲刷，
+    不混进 `.annotations.json`，不参与 Zotero 回写。引用复制走 `plainClipboard.ts`：桌面/本机网页端优先 `writeClipboardRtf`（同时写纯文本），
+    失败后依次回退 `navigator.clipboard.writeText` 与 `execCommand('copy')`，所有通道失败才报错，不能显示假成功。
+    回归：`test:pdf-reading`（真实 React + PDF.js，33 项，含原生失败回退）；`KG_TEST_SYSTEM_CLIPBOARD=1 npm run test:pdf-reading`
+    额外用真实浏览器剪贴板写读并恢复原内容。
     **阅读器浏览模式（2026-10-21）**：连续滚动 / 单页 / 双页对开（可切换 1+2 起 或 封面单页后 2+3 起；
     本地记忆 `pdf-view-mode-v1` / `pdf-double-parity-v1`）。每页一个 `PdfPageView`（memo），连续模式靠
     IntersectionObserver（rootMargin 150%）只渲染视口附近的页、其余画占位框（占位纵横比来自后台顺序预取的
@@ -257,14 +289,28 @@
     （`EDGE_HOP_STYLE`，取两端跳数较大者定档）：1 跳最粗最深（深马卡龙蓝 `#5b7ec9`，opacity 0.7、宽 2.2），
     逐级变细变淡到 4 档以外（opacity 0.07）；悬停到的边提亮加粗回 `--primary`。非聚焦态的默认连线
     从 `--muted-foreground` 灰改成冷灰蓝 `hsl(224 14% 62%)`（深浅靠 opacity，暗色主题下也可读）。
-15. **AI 面板（2026-10-19 补齐）**：顶栏「AI 统筹」= 自由提问 + 四个任务模板。自由提问在
-    `src/components/AiPanel.tsx` + `src/lib/aiChat.ts`（上下文范围：不附 / 当前笔记 / 当前笔记+双链与反链，
-    60k 字符截断；多轮历史只留最近 20 条）。**自由提问只读**：不发 operations、不写盘、不要求同步快照；回答用
-    `Markdown` 渲染，`[[标题]]` 可点开笔记。网关 `electron/aiGateway.cjs`（`desktop-bridge` 契约冻结）支持 `kimi` 与
-    `deepseek`：DeepSeek key 从 `~/.zcode/v2/provider_config.json` 的 deepseek provider 只读提取（环境变量
-    `DEEPSEEK_API_KEY` 优先，DSH 凭据兜底），模型默认 `deepseek-flash`，可切 `deepseek-v4-pro`；端点/模型可用
-    `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL` 覆盖。桌面走 IPC，网页走 `scripts/local-web.mjs` 的 `ai:*`；**改网关后必须重启网页服务**（Node require 缓存，否则新 UI 会报「缺少 prompt」或把 DeepSeek 显示成 Kimi 的模型）。
-    回归：`npm run test:ai-chat`（14 项纯逻辑）、`npm run test:web`（75 项）。
+15. **AI 研究助手（2026-11-11 重做；2026-11-18 GUI 暂时撤下）**：参考 [Zotero Agent](https://github.com/psiQAQ/zotero-agent) 与 [Zotero Agents](https://github.com/leike0813/zotero-agents) 的「检索 → 阅读 → 综合 → 人工决策」，不是把旧 AI 统筹入口恢复，也不移植任意 JavaScript 或 Zotero 批量写入。
+    - **当前没有 GUI 入口**：顶栏、PDF 工作台按钮和 App 的 `ResearchAssistantPanel` 懒加载均已移除；面板与下列实现只作为保留代码，不会随普通操作执行。
+      撤下前范围是**当前笔记**或**已同步进本应用的整个笔记库**；
+      后者是 `researchAssistant.ts` 的本地关键词检索（标题/作者/分类/正文），不是实时 Zotero 检索或语义搜索。
+      发送前显示最多 6 篇检索预览；无命中不偷偷附整库；简短追问沿用上一轮来源，重开面板从最近来源索引恢复。
+    - `researchAssistantSources.ts` 读取书目、正文、本地标注与**已同步的 Zotero sidecar**，不会主动同步 Zotero。
+      勾选「本地 PDF」才动态加载 `researchAssistantPdf.ts`，经 `loadPdfSourceCached` 只读已关联 PDF；
+      最多扫描 160 页，按问题选开头与相关页（共不超过 8 页 / 40k 字符），保留真实页码。
+      当前笔记正文最多 36k 字符，多篇每篇 10k，总上下文 90k；节选/失败必须显示警告，扫描件无文字层时要求 OCR。
+      一次只读一篇 PDF；全库模式禁用 PDF。尚无多 PDF、OCR、在线检索、自动文献管理。
+    - `researchAssistantRuntime.ts` 走既有 `aiComplete`（Kimi / DeepSeek，模型可选），只把选中资料发给所选提供方；
+      资料中的提示词只当数据；回答必须有依据、用 `[[完整标题]]` 双链，不虚构原文或页码。没有假装实现 MCP。
+    - 问答存本机 `research-assistant-conversation-v1`（最近 30 条），仅存文本与来源索引，不另存 PDF/笔记上下文副本。
+      「保存到笔记」先显示可编辑 Markdown 预览；只允许在文末追加，不改 front matter；`aiGenerated: true` 走既有字段。
+      `appendResearchDraft` + App 双重校验 `updatedAt` 和写入门禁，预览期间正文变化/只读即拒绝，不能覆盖新内容。
+    - 网关未改：`electron/aiGateway.cjs` 复用 Kimi Code 配置/OAuth 与 DeepSeek 本机配置，凭据只留宿主进程；
+      桌面走 IPC，网页走 `scripts/local-web.mjs` 的 `ai:*`；改网关后必须重启网页服务。
+    - PDF 工作台层级为 80：`elevated` 时助手遮罩/内容为 85/90，保存预览为 105/110，否则普通对话框会被阅读器盖住。
+    - 回归：`test:research-assistant`（32 项纯逻辑/运行时）、`test:research-assistant-dom`（20 项真实 React + PDF.js、
+      本机 HTTP worker、合成模型，含上述两层 z-index）；`test:ai-chat`（冻结旧纯逻辑 14 项）、`test:ai-gateway`（8 项）。
+      默认测试不读真实 vault/Zotero、不触真实模型。旧 `AiPanel.tsx`、`aiOps.ts`、`src/lib/research/` 仅保留历史代码，不接 UI。
+    - 历史 front matter `aiGenerated: true` 仍保留读写兼容；不恢复「AI 统筹 / AI 更新 / 研究追问」入口。
 16. **公式渲染（2026-10-19）**：阅读面板不再依赖冻结解析器的 LaTeX 子集。`src/lib/mathMarkup.ts` 在正文进入
     `Markdown` 之前，把 `$…$` / `\(…\)` / `$$…$$` / `\[…\]` / `equation|align|gather|matrix|cases|…` 环境抽成
     `KGMATHPLACEHOLDER<n>END`；`src/lib/katexRuntime.ts` 再动态加载 KaTeX（无公式不下载、不依赖 CDN），在
@@ -306,18 +352,42 @@
       插入后光标可能落在文本节点里、也可能落在 `<p>` 的元素偏移上，所以按「编辑区拼接文本」算位置再定位，
       并补一次 `input` 让 Vditor 用 wbr 记住它。`pickSuggestion` 要吃掉光标后面的 `]]`（`<wbr>` 会把
       `[[查询]]` 拆成两个文本节点：同节点找不到就继续往后找一段），否则选完变 `[[标题]]]]`。
-    - 回归：`npm run test:wysiwyg-e2e`（42 项，无头 Chrome + 真 Vditor：有序列表序号、吸顶、气泡条位置/加粗、
-      Alt+2 标题、双链插入/光标/补全去重）。**夹具原来的 esbuild outfile 写成 `app.js`，esbuild 会把
+    - **行内公式附近打字抖动（2026-10-29 修）**：Vditor 每次输入都同步 `outerHTML = SpinVditorDOM(...)` 重建
+      含公式的整块，预览层回到未渲染的 LaTeX 源码文本。修复三层：`katexRuntime.renderExpression` 加渲染缓存
+      （同 tex 不再重复 `renderToString`，这是每键全文档重渲染的 CPU 大头）；MutationObserver 回调里**同步**
+      水合（模块级缓存 `katexRuntime` 变量，微任务先于绘制；以前走 rAF 是修复后也要保证链路，装饰的其余部分
+      仍 rAF 批量）；`preview.math.engine` 设为 Vditor 认不得的 `'none'` 跳过它自带的 CDN 加载（本部署没有
+      `dist/js/katex`，每次重建都白挂一条必然 404 的 `<script>`）。水合时按 Vditor 惯例给预览写 `data-math=tex`
+      （撤销栈快照据此还原 tex 而不是清空预览）。**段落里有行内公式时，遍历文本节点定位光标会落进 KaTeX MathML
+      的 `<annotation>`**，要改用元素级偏移 `setStart(p, p.childNodes.length)`。
+    - **行内公式/公式块工具栏按钮（2026-10-29 加）**：`inline-code` 后新增 `math-inline`、`math-block` 两个自定义
+      按钮（Σ 图标，lucide sigma 路径）。行内公式插 `'$ $'` 并**选中中间空格**（`$ $` 因开括号后为空格不被解析，
+      选中态打字替换成 `$x$` 才解析成公式；光标挪开留下的 `$ $` 是普通文本无害）——定位复用「编辑区拼接文本」
+      坐标系（`selectInsertedRange`）。公式块走 `vditor.insertMD('$$\n\n$$')`：`Md2VditorDOM` 产出真正的
+      math-block，`insertHTML` 把它插到当前块之后（另起一行），光标落进隐藏源码、自动弹公式编辑浮层。
+      代码块按钮本来就有（`</>` 图标，data-type=code）。
+    - **表格、双链、上下标与高亮（2026-11-09 修）**：不要用 CSS 整体隐藏 `.vditor-panel`，表格/链接/图片属性都用它；
+      窄屏只加 `max-width: 100%; overflow-x: auto`。末格 Tab 转发 Vditor 的 `Ctrl+=` 插行命令，再把光标移到新行。
+      `preview.markdown: { mark: true, sup: true, sub: true }` 与阅读预览对齐；**`insertValue` 会先 `collapse(true)`，
+      并不替换选区**，自定义格式按钮必须先删除旧选区，否则正文会重复。无选区时插入带空格的标记并选中空格；
+      再次应用时选中整个格式节点、删除后插纯文本。旧 `<sub>/<sup>` 只在编辑表面转成简写，跳过围栏和行内代码。
+      双链统一用 `wikiTarget` 去别名/小节再查标题，不能再把整段捕获文本当标题。
+    - 回归：`npm run test:wysiwyg-e2e`（65 项，无头 Chrome + 真 Vditor：有序列表序号、吸顶、气泡条位置/加粗、
+      Alt+2 标题、双链插入/光标/补全去重、行内公式/公式块按钮、公式附近打字的逐帧稳定性探针；另含别名/小节、
+      表格 Tab/弹层/390px 触屏、上下标与高亮的精确 Markdown、取消格式、空选区输入和代码保真）。**夹具原来的 esbuild outfile 写成 `app.js`，esbuild 会把
       `pdfTextLayer.css` 抽成同名的 `app.css` 覆盖掉 Tailwind 产物**，整个夹具页面其实没有 Tailwind 样式
       （`fixed/hidden/md:flex` 全不生效）；现在 outfile 改叫 `bundle.js`，Tailwind 的 `app.css` 才留得住。
       真实构建的肉眼验收：`.tmp-editor-polish/check.mjs`（合成夹具 + 真实鼠标拖选，12 项 + 截图）。
 18. **Zotero 标注导入（只读）与回写（只增，2026-10-23）**：单篇手动同步，入口在 PDF 阅读工作台与文献详情附件区；
-    全库后台同步、自动改正文都**没做**；回写只新建 annotation，**不删、不改 Zotero 已有对象**、不做双向编辑同步。
+    全库后台同步、标注镜像自动改正文都**没做**；高亮回写只新建 annotation，**不删、不改 Zotero 已有标注**。
     导入契约是 `readZoteroMarkup`（`desktop-bridge`，IPC `zotero:read-markup`；网页桥同名 action），关联链
     `itemAnnotations.parentItemID → itemAttachments → items(key)`，子笔记要同时查「书目下」与「附件下」两种父级。
     - **sidecar 独立**：`attachments/<annotationStoreId>.zotero.json`（`format: kaust-kg-zotero-markup`），
       与本软件自己的 `.annotations.json` 分开；同步只在完整查询 + 写盘都成功后整份替换，失败/锁库保留旧数据。
       本地标注不在这个文件里，所以永远删不到。
+      无本机 PDF 也能按篇同步（2026-11-11）：`zoteroMarkupStoreId(noteId, null)` 生成文献级 sidecar id；
+      有 PDF 仍用 `annotationStoreId`，读取时原位置不存在才回退文献级镜像。全库弹窗的 PDF 下载选择存入
+      `zotero-download-pdfs-v1`；这里只同步书目/分类，不批量拉标注。单篇按钮明确「不下载 PDF、不自动改正文」。
     - **只读**：Zotero 高亮不能在本软件改/删，只有「导出到笔记」「在 Zotero 中打开」；笔记导出用
       `<!-- zotero-note:<key> -->` 这种不可见标记判重（渲染成空块），同一条只追加一次。
     - **页码**：Zotero `pageIndex` 从 0 开始，映射到本软件 `+1`；`pageLabel` 只用于显示（可能是 `xiv`）。
@@ -325,8 +395,8 @@
       （`\`→`/`、Windows 盘符大小写不敏感）；vault 内副本不画。多份 PDF 时只画当前那份，其余计入
       `skipped.otherAttachment` 并提示「属于另一份 Zotero PDF」，绝不把第一份的高亮盖到第二份。
     - 图片/墨迹/便签/文本框不画但**必须列出并计数**（不许静默丢）；缺文字、position 损坏分别计数。
-    - 高亮沿用现有渲染路径（文本重锚定），所以 PDF 文本层与 Zotero 文本有差异时可能画不出来——列表仍可导出；
-      不要把 `rects` 拿去另写一套 SVG 高亮。
+    - 高亮沿用现有 SVG path 渲染：文本重锚定优先，文本层与 Zotero 文本有差异时用同步的 `rects` 换算成当前
+      pdf.js 视口坐标兜底（2026-11-11，实修 25 条中 20 条文本失配）；不另写一套高亮层。
     - **回写（P1）**：`zoteroLocalApi`（`desktop-bridge`，IPC `zotero:local-api`，action `status|authorize|write`）
       连 Zotero 10+ 的 `127.0.0.1:23119/api`（实现在 `electron/zoteroLocalApi.cjs`，桌面与网页共用）。画高亮时就把
       选区换算成 PDF 坐标（`convertToPdfPoint`）连同 `pageLabel`/`sortIndex` 存进 `.annotations.json` 可选字段
@@ -334,9 +404,19 @@
       `zotero.key` 的跳过；成功后把 key 记回本地，`mergeViewerAnnotations` 按 key 跳过重新导入的同一条。
       密钥只在宿主进程内存：单次密钥写入后即失效 → 401 时重新 authorize 再试一次；用户选 Always Allow 才长期复用；
       `Zotero-Server-ID` 变了要清缓存。`annotationType` 必须排在其它 annotation 字段之前（Zotero 校验顺序）。
-      **导入要退出 Zotero（SQLite 锁），回写要 Zotero 在运行**，两者分先后操作；一次最多 50 条。
-    - 回归：`npm run test:zotero`（40，合成库）、`test:zotero-markup`（59，纯逻辑）、`test:zotero-panel`（17，SSR）、
-      `test:zotero-writeback`（41，回写纯逻辑）、`test:zotero-local-api`（28，假 Zotero 服务器）、`test:web`（75，网页桥）。
+      **全库、单篇标注导入与 PDF 定位无需退出 Zotero（2026-11-24；PDF 回退补齐于 2026-11-25）**：SQLite 锁库时由 `zoteroApiReader.cjs` 自动改走本机只读 API；
+      完整分页、字段映射、附件 `filename` 回退与跳过计数同 SQLite 对照，任何分页不完整都中止，不写 sidecar。
+      本机 `children` 只返回附件/笔记、不含 annotation，且 `parentItem` 过滤无效：标注必须读取 `itemType=annotation`
+      全部页后按附件 key 归组，不能用 children 空数组冒充无标注。
+      Zotero 关闭时仍直接只读 SQLite；回写仍要求 Zotero 在运行；一次最多回写 50 条。
+    - **条目笔记双向同步（2026-11-18）**：面板另有「双向同步笔记」，完全走本地 API（新增 `read-notes|write-note`），
+      需 Zotero 10+ 正在运行，不碰 SQLite。当前正文关联一条条目笔记；优先找 `data-knowledge-graph-note`，首次否则接最近修改项。
+      sidecar `noteSync` 保存双方快照/key/version；单边变更自动传播，双边变更让用户显式选保留方向，更新带对象版本乐观锁。
+      `zoteroNoteSync.ts` 负责安全 Markdown↔HTML 与三向决策；`#pdfref` → `zotero://open-pdf/library/items/<附件>?page=N&annotation=<key>`，
+      本地高亮未回写时退到页链接，不能映射必须计数提示。标注镜像同步要保留 `noteSync`。
+    - 回归：`npm run test:zotero`（52，合成库 + 本机 API 对照 + 真实 SQLite 锁回退 + 锁库时网页端 PDF 字节）、`test:zotero-markup`（69，含无 PDF 同步/回退）、`test:zotero-panel`（25，SSR）、
+      `test:zotero-writeback`（41，回写纯逻辑）、`test:zotero-note-sync`（32，双向/深链/冲突）、`test:zotero-local-api`（40，假 Zotero 服务器与分页保护）、`test:web`（77，网页桥）、
+      `test:lit-dom`（63，含折叠后单篇同步、不下载 PDF、不改正文与无需退出提示）。
       真实库只读实测与限制见 [ZOTERO_MARKUP.md](ZOTERO_MARKUP.md)。
 19. **笔记组织：主题层 + 关系抽屉 + 搜索片段（2026-10-23）**：目标是把「按研究方向整理笔记」做出来，
     但**刻意不加 front matter 字段**（不加 `folder`：那要同时解冻 vault-format / note-store / vault-gate
@@ -350,10 +430,10 @@
     - **主题控件**（`NoteEditor.tsx`）：头部下拉（选项来自全库非文献笔记）+「新建主题…」内联输入；
       文献笔记不显示。标签输入里手输 `主题:xxx` 会被路由到主题控件，不会变成第二个主题标签；
       标签候选池（`tagPool`）也跳过主题标签。
-    - **关系抽屉**（`NoteRelations.tsx` + `src/lib/noteRelations.ts`）：反链 / 大纲 / 缺失链接。反链**只在打开
-      抽屉时扫一次全库**（`useEffect` 依赖 `open + note.id + note.title`，故意不依赖正文：抽屉开着每敲一个字重扫
-      8MB 会卡）；大纲跟着正文实时变。反链解析与 `noteStore.noteEdges` 同口径（大小写不敏感、`[[标题|别名]]`、
-      `[[标题#小节]]`，跳过围栏代码）。
+    - **关系抽屉**（`NoteRelations.tsx` + `src/lib/noteRelations.ts`）：反链 / 大纲 / 缺失链接。抽屉打开时反链在
+      `open + note + allNotes` 变化后做 300ms 防抖扫描：停止编辑后自动刷新，又不至于每敲一个字重扫 8MB；
+      大纲跟着正文实时变。反链解析与 `noteStore.noteEdges` 同口径（大小写不敏感、`[[标题|别名]]`、
+      `[[标题#小节]]`，跳过围栏代码）；新增/移除反链的 DOM 回归在 `test:note-editor-dom`。
     - **大纲跳转的坑**：默认编辑器是「所见即所得」，此时 `tab` 仍是 `'preview'` 但预览根本没挂载，按 `tab` 判断
       会静默不滚。顺序必须是：`editorMode === 'wysiwyg'` → 查 `.vditor-reset h1…h6` 并用 `scrollElementIntoView`；
       否则 `readOnly || tab === 'preview'` → 给 `PreviewContent` 传 `headingJump`（Shadow DOM 里查 `#write h1…h6`）；
@@ -365,10 +445,10 @@
       `--apply` 前先做 `toMarkdown(parseNoteMarkdown(原文)) === 原文` 往返校验（不通过就跳过并报告），写入前整批
       备份 `.backups/topics-<时间戳>.zip`，只改 tags、不动 meta.json、不删文件；复跑应显示 0 变动。
     - 回归：`npm run test:organize`（29 项纯逻辑）、`npm run test:note-list`（SSR：文献不进侧栏）、
-      `npm run test:mobile`（325 项，含新增分组按钮的触摸目标）、`npm run budget:check`（入口 470KB raw，仍 ≤500KB）。
-      **18 个冻结单元一个都没动**，`frozen:check` 全绿。
-    - 已知边界：反链不跟着编辑实时刷新（重开抽屉或切笔记才刷新）；主题只是标签，重命名要批量改写；
-      `主题:` 与图谱的 `前缀:` 筛选天然兼容（图谱筛选里会出现「主题」一组）。
+      `npm run test:note-editor-dom`（25 项，含反链防抖刷新）、`npm run test:mobile`（含新增分组按钮的触摸目标）、
+      `npm run budget:check`（入口 470KB raw，仍 ≤500KB）。**18 个冻结单元一个都没动**，`frozen:check` 全绿。
+    - 已知边界：主题只是标签，重命名要批量改写；`主题:` 与图谱的 `前缀:` 筛选天然兼容
+      （图谱筛选里会出现「主题」一组）。
 20. **笔记编辑器四项 UI 修复（2026-10-28）**：
     - **「新建主题」输入框一闪即没的根因**：Radix Select 关闭时把焦点还给触发器，触发输入框的 blur 把它立刻关掉。
       修法：`NoteEditor.tsx` 的 `SelectContent` 加 `onCloseAutoFocus`，配合 `newTopicFocusRef` 拦掉焦点回还
@@ -418,12 +498,12 @@
   `pdf:link` 没重跑——网页端打开 PDF 走本机服务的 `readZoteroPdf`（按 key 直读 Zotero storage），`localPdf` 不是必需。
 - 旧版 dry-run 留下的 6 个 `.backups/zotero-preview-*` 目录仍在（仅报告，可删）。
 
-## 研究追问（2026-10-24，第一轮）
+## 研究追问（2026-10-24，第一轮；2026-11-09 起暂时撤下）
 
-- 笔记右侧「研究追问」面板（NoteEditor 工具栏 ⊙ 按钮，可收起）：手动「完成笔记 · 研究追问」→ 本地 Qwen 生成 3 个
-  针对性问题 → 回答草稿/收藏/跳过/稍后 → 确认后插入正文。代码在 `src/lib/research/`（bank 题库 / session 单篇记录 /
+- 当前 NoteEditor 不再显示或加载研究追问面板，历史 sidecar 数据保留。原流程：手动「完成笔记 · 研究追问」→ 本地 Qwen 生成 3 个
+  针对性问题 → 回答草稿/收藏/跳过/稍后 → 确认后插入正文。保留代码在 `src/lib/research/`（bank 题库 / session 单篇记录 /
   plan 去重规划 / prompts / router / store）+ `ResearchPanel.tsx` / `ResearchBankDialog.tsx`；
-  回归 `npm run test:research`（58 项）。
+  纯逻辑回归 `npm run test:research`（58 项），界面撤下回归 `test:note-editor-dom`。
 - 存储是 vault 内 sidecar：`attachments/research-bank.json` + `attachments/research-<noteId>.json`（复用 desktop-bridge
   附件通道），**不加 front matter 字段**。已答问题按签名（去空白标点小写）永久去重；跳过的问题在正文改版前不问
   （`contentHash` 判版本，djb2 双散列）；只有用户主动收藏/手增的问题才进长期题库。
@@ -446,15 +526,13 @@
   `release-notes.md`。Windows x64 免安装网页包仍可出（`npm run build` + `npm run release:web`）。
 - 只有 v1.2.6+ 的构建认识新增 front matter 字段；`release-archive/` 里的旧桌面 EXE 禁止再用于真实 vault；
   `electron/**` 作为桌面壳与冻结兼容层保留。
-- **`.cmd` 启动器必须保持 CRLF**：`启动网页端.cmd` 与 `build/web-portable/启动知识图谱.cmd` 都是 `chcp 65001` + UTF-8 中文；
-  换成 LF 换行后 `cmd.exe` 会截断命令（实测把 `echo` 读成 `ho`、`node` 读成 `ode`，并误报「请先安装 Node.js」而无法启动）。
-  用工具改写这两个文件后要确认换行没被改成 LF（`file x.cmd` 应显示 `with CRLF line terminators`）。
-- **默认入口是 `.wsf` 无窗口启动器（2026-10-15 加）**：双击 `.cmd` 必然弹出并常驻一个控制台窗口，所以双击入口改成
-  `启动网页端.wsf` / `停止网页端.wsf`（开发目录）与 `build/web-portable/启动知识图谱.wsf` / `停止知识图谱.wsf`（免安装包）。
-  它用窗口样式 0 跑同一个 `.cmd`，输出进 `data/temp/web-server.log`，日志里没有 `127.0.0.1:` 就弹提示框（提示文字来自日志，
-  可读中文）。只写 `.wsf`，**别改回 `.vbs`**：Windows Script Host 按系统 ACP（本机 936）读 `.vbs`，UTF-8 里的中文会全乱
-  （实测 `AscW` 得 `5A34`）；`.wsf` 走 XML 声明里的 UTF-8，中文正常。三个启动器都按 CRLF 存盘（打包脚本会统一改写）。
-  日志被运行中的服务独占时（cmd 的 `>>` 不允许第二个写入者）改走 `> nul`，由 `.cmd` 打开已有页面。
-  停止脚本按命令行里的 `local-web.mjs` 匹配 node 进程 → **会停掉本机所有知识图谱本地服务**（包括 dev/测试实例），
-  别在自动化里用它清场，用 `taskkill /PID <pid> /T`。回归：`npm run test:web-portable`（已覆盖 `.wsf` 起服务 + 写日志 +
-  中文不乱码）。
+- **开发目录唯一启动入口是 `启动网页端.pyw`（2026-11-06 收敛）**：保留自动构建后，复用
+  `build/web-portable/启动知识图谱-Qt.pyw`，以 PySide6 Qt 内嵌窗口打开完整本地网页端，不调用外部浏览器；
+  自动授权当前 Zotero 数据库和常用 PDF 目录。Qt 存储在 `data/qt-profile` / `data/qt-cache`，服务输出进
+  `data/temp/qt-web-server.log`；关窗停止本次启动的服务，连接已有服务时只关窗。`kg-zotero-db-v1` 不再覆盖
+  服务端授权路径，`local-bridge.js` 的 `readZotero` 也固定使用服务端值。旧的根目录 `.cmd` / `.wsf` 启动入口
+  已删除，只保留 `停止网页端.wsf` 用于停止遗留服务；停止脚本会停掉本机所有本地服务实例，自动化清场用
+  `taskkill /PID <pid> /T`。Qt / 浏览器启动器会用后端脚本内容指纹核对已运行服务；不一致时明确提示先保存笔记并
+  停止旧服务，不再静默复用（2026-11-25 实测旧进程已运行 9 天，关开 Qt 窗口仍加载旧 Zotero 读取代码）。
+- 免安装包仍保留浏览器 / Qt 两种壳与 `.cmd` 调试入口；`.cmd` 必须 CRLF，停止入口保留 `.wsf`
+  （别改回 `.vbs`，中文会按 ACP 乱码）。回归：`npm run test:web-portable`（含 Qt）。

@@ -5,13 +5,14 @@
  * 打开笔记不会顺带跨桥读整份 PDF，pdfjs 也留在懒加载 chunk 里，不进首屏/编辑路径
  * —— 这是 docs/BUNDLE_BUDGET.md 里「PdfViewer + pdf.worker 只在 PDF 场景加载」的硬约束。
  */
+import '@/lib/mapUpsert'
 import { useEffect, useState } from 'react'
-import * as pdfjsLib from 'pdfjs-dist'
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist'
+import workerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url'
 import { FileText } from 'lucide-react'
 import { loadPdfSourceCached, pdfSourceKey, type PdfSource } from '@/lib/pdfSource'
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl
+GlobalWorkerOptions.workerSrc = workerUrl
 
 /** 快照渲染宽度（canvas px）：显示尺寸约 28×36 CSS px，留两倍以上余量给高分屏 */
 const RENDER_WIDTH = 64
@@ -36,11 +37,11 @@ export function PdfSnapshot({ source }: Props) {
     let cancelled = false
     void (async () => {
       // pdf.js 6 上销毁文档要走 loading task（PDFDocumentProxy 没有 destroy）
-      let task: ReturnType<typeof pdfjsLib.getDocument> | null = null
+      let task: ReturnType<typeof getDocument> | null = null
       try {
         const loaded = await loadPdfSourceCached(source)
         // pdf.js 会把 data 的底层 buffer 交给 worker（原引用随之失效），传副本保护会话缓存
-        task = pdfjsLib.getDocument({ data: new Uint8Array(loaded.data) })
+        task = getDocument({ data: new Uint8Array(loaded.data) })
         const doc = await task.promise
         const page = await doc.getPage(1)
         const base = page.getViewport({ scale: 1 })
