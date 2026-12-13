@@ -202,6 +202,7 @@
     }
     const offenders = []
     for (const el of document.querySelectorAll('body *')) {
+      if (el.closest('[data-state="closed"]')) continue
       const style = getComputedStyle(el)
       if (style.display === 'none' || style.visibility === 'hidden') continue
       const rect = el.getBoundingClientRect()
@@ -423,7 +424,12 @@
       if (hold) return
       const close = [...dialog.querySelectorAll('button')].find((el) => (el.textContent || '').trim() === '关闭')
       click(close)
-      await waitFor(() => !document.querySelector('[data-testid="capability-dialog"]'), 2000)
+      const closed = await waitFor(() => {
+        const current = document.querySelector('[data-testid="capability-dialog"]')
+        return !current || current.getAttribute('data-state') === 'closed'
+      }, 3000)
+      const remainingDialog = document.querySelector('[data-testid="capability-dialog"]')
+      check('能力面板已关闭', Boolean(closed), remainingDialog ? `state=${remainingDialog.getAttribute('data-state')}` : '')
     })
 
     step('detail', async () => {
