@@ -91,6 +91,11 @@ DOI/arXiv 导入、界面同步与文献表多选下载共用 `src/lib/openAcces
    「认得出声明」的写入方，一个**认得出声明却复现不出字段**的旧页面照样能过。服务端改为比对「新文本里字段还在不在」：
    声明了 `requiredCapabilities` 的笔记丢了这些字段（或声明行本身、或把值清空）就**整批拒绝**并在界面报错；
    `meta.json` 同样不能丢 `formatVersion` / 自定义顶层键。`npm run test:web` 覆盖（56 项）。
+   **2026-12-06 同步 JSON 全字段往返**：`syncFile.parseLiterature` 曾只恢复基础文献字段，自动/手动重载会在内存清掉
+   Zotero key、PDF 计数与 `localPdf`，再触发服务端门禁（真实 1984 篇探针：1791 篇 key/计数、451 篇 localPdf 受影响）。
+   现由 `parseLiterature` 完整还原，`canonNote` / `parseNotes` 同步保留 `aiGenerated`，备份导入共用安全解析器；
+   覆盖同步文件前做序列化往返自检，不一致则不调用写文件接口。`test:vault` I 组覆盖全字段、零值计数、Markdown 声明与拒绝覆盖。
+   若同步快照本身比 md 旧、快照里已经缺字段，门禁仍应拒绝：先从当前磁盘「保存到同步文件」生成新快照，再重载。
 9. **PDF 阅读器（`src/components/PdfViewer.tsx` + `src/components/pdfTextLayer.css`）**：canvas 画页面，textLayer 只负责划选/高亮锚定。
    pdf.js 6 的契约有三处容易踩，少一处就会出现「整页文字重影」（2026-10-15 修过）：容器必须带 `textLayer` 类（pdf.js 不自己加）、
    必须引入 textLayer 的最小样式（`pdfTextLayer.css`，`color: transparent` + 绝对定位）、缩放变量是 `--total-scale-factor`
@@ -497,6 +502,10 @@ DOI/arXiv 导入、界面同步与文献表多选下载共用 `src/lib/openAcces
   同日还改了 `src/components/PdfViewer.tsx`（PDF 预览重影）与 `scripts/start-local-web.mjs`（Zotero 库路径）。**未做**：
   `pdf:link` 没重跑——网页端打开 PDF 走本机服务的 `readZoteroPdf`（按 key 直读 Zotero storage），`localPdf` 不是必需。
 - 旧版 dry-run 留下的 6 个 `.backups/zotero-preview-*` 目录仍在（仅报告，可删）。
+- **2026-12-06 双链与重复副本修复**：截图里的缺失 `?` 来自「目标 md 存在但未进 meta」，不是解析器误判；只把明确被引用的
+  8 篇生成纳管副本（0 删除、原未纳管源文件逐字节不变），并把 `学习/查新 · 片上光学匹配滤波.md` 从旧短版升级为
+  `公路交通识别/` 同名长检索版。备份 `.backups/wiki-links-20261206T073205.zip`；meta 与同步快照 1984→1992，
+  总览及查新页 broken links 均为 0；Qt 真实窗口确认长版内容，点击 QD 月度计划双链打开既有笔记。
 
 ## 研究追问（2026-10-24，第一轮；2026-11-09 起暂时撤下）
 

@@ -7,8 +7,9 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import type { Note } from '@/types/note'
+import type { LiteratureMeta, Note } from '@/types/note'
 import { emptyLiterature } from '@/types/note'
+import { parseNotes, saveNotesToSyncFile, serializeNotes } from '@/lib/syncFile'
 import {
   META_FILE,
   assignFileNames,
@@ -722,6 +723,64 @@ async function main() {
   await check('找不到时标记 missing，不丢数据', () => {
     const m = locateAnchor('完全不相干的一页文字内容。', anchor)
     assert.deepEqual(m, { status: 'missing', index: -1, length: 0 })
+  })
+
+  console.log('\nI. 同步 JSON 往返（重新载入不得丢元数据）')
+  const fullMeta: Required<LiteratureMeta> = {
+    authors: ['Zeng, Jinshan'],
+    venue: 'IEEE Transactions on Signal Processing',
+    year: 2014,
+    doi: '10.1109/tsp.2014.2309076',
+    citekey: 'zeng2014subb',
+    attachments: ['attachment-1'],
+    collections: ['学习/正则化'],
+    zoteroKey: 'KSIY9RKQ',
+    zoteroKeys: ['KSIY9RKQ', 'AAAA1111'],
+    localPdf: 'D:/papers/half-thresholding.pdf',
+    zoteroPdfCount: 0,
+    zoteroAvailablePdfCount: 0,
+  }
+  const syncNote = mk('<sub>1/2</sub> Regularization: Convergence of Iterative Half Thresholding Algorithm', {
+    id: 'zotero-ksiy9rkq', type: 'literature', grade: '', aiGenerated: true, literature: fullMeta,
+  })
+  await check('普通笔记与文献一起同步，全部文献字段、AI 来源与零值 PDF 计数逐字段往返', () => {
+    const ordinary = mk('普通笔记也在同步范围内', { id: 'sync-ordinary' })
+    const serialized = serializeNotes([ordinary, syncNote])
+    const restored = parseNotes(serialized)
+    assert.deepEqual(restored, [ordinary, syncNote])
+    assert.equal(restored!.filter((note) => note.type === 'literature').length, 1)
+    assert.equal(serializeNotes(restored!), serialized)
+  })
+  await check('同步重载后生成的 Markdown 仍带声明与全部受保护字段', () => {
+    const restored = parseNotes(serializeNotes([syncNote]))!
+    const markdown = toMarkdown(restored[0])
+    assert.match(markdown, /formatVersion: 2/)
+    assert.match(markdown, /minimumWriterVersion: 2/)
+    assert.match(markdown, /requiredCapabilities:.*zoteroKeys.*localPdf.*aiGenerated/)
+    assert.match(markdown, /zoteroKey: "KSIY9RKQ"/)
+    assert.match(markdown, /zoteroKeys:.*AAAA1111/)
+    assert.match(markdown, /localPdf: "D:\/papers\/half-thresholding.pdf"/)
+    assert.match(markdown, /zoteroPdfCount: 0/)
+    assert.match(markdown, /zoteroAvailablePdfCount: 0/)
+    assert.match(markdown, /aiGenerated: true/)
+  })
+  await check('覆盖同步文件前做往返自检；丢字段时不调用写文件接口', async () => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'window')
+    let writes = 0
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+      knowledgeGraphDesktop: { writeSyncFile: async () => { writes++; return { filePath: 'notes.json' } } },
+    } })
+    try {
+      const reordered = { ...syncNote, literature: Object.fromEntries(Object.entries(fullMeta).reverse()) as LiteratureMeta }
+      await saveNotesToSyncFile([reordered], 'notes.json')
+      assert.equal(writes, 1)
+      const invalid = { ...syncNote, literature: { ...fullMeta, zoteroPdfCount: Number.NaN } }
+      await assert.rejects(() => saveNotesToSyncFile([invalid], 'notes.json'), /自检失败/)
+      assert.equal(writes, 1)
+    } finally {
+      if (previous) Object.defineProperty(globalThis, 'window', previous)
+      else Reflect.deleteProperty(globalThis, 'window')
+    }
   })
 
   console.log(`\n结果：${passed} 通过，${failures.length} 失败`)

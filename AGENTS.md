@@ -47,6 +47,7 @@
    同步会新建缺失文献，复用 `zoteroImport` 规则。**任何写盘路径必须认识 front matter 字段**，老构建会静默丢字段。
 8. 写入门禁（`vaultGate.ts` + 服务端 `vault-write-guard.mjs`）：声明超能力就只读；UI 按磁盘原文锁定并拦截修改/删除；
    回写必须保留不认识字段；服务端比对「新文本里字段还在不在」，丢了就整批拒绝。加字段 = 加能力（`CAPABILITY_FIELDS`）。
+   同步 JSON 也必须全字段往返（含 Zotero/PDF/`aiGenerated`），覆盖前自检；回归在 `test:vault` I 组。
 各功能点（PDF 阅读器、内嵌面板、图谱聚类/焦点、AI 研究助手、公式、WYSIWYG 编辑器、Zotero 标注、主题层）的
 实现位置、踩坑与回归测试名 → `docs/DEV_MEMORY.md`「文献数据模型」第 9–19 条；
 已撤下的「研究追问」本地助手（题库/单篇记录/ollama 路由/sidecar 存储）→ `docs/DEV_MEMORY.md`「研究追问」。

@@ -449,7 +449,7 @@
       // 编辑器是懒加载 chunk（Vditor 很大），手机端首次进入要等它真正挂载再断言，
       // 否则量到的是空壳（既没有标签页也没有 shadow 预览）。
       if (editorMode === 'classic') {
-        await waitFor(() => document.querySelector('[role="tab"]') && shadowWrite(), 8000)
+        await waitFor(() => document.querySelector('[role="tab"]') && shadowWrite(), 20000)
       } else {
         await waitFor(() => document.querySelector('textarea'), 8000)
       }

@@ -375,8 +375,8 @@ export default function App() {
   const importJson = async (file: File) => {
     if (!requireFullLibrary()) return
     try {
-      const arr = JSON.parse(await file.text()) as Note[]
-      if (!Array.isArray(arr)) throw new Error('bad format')
+      const arr = parseNotes(await file.text())
+      if (!arr) throw new Error('bad format')
       const { added, updated } = api.mergeByTitle(arr)
       toast.success(`已导入：新增 ${added} 篇，按标题更新 ${updated} 篇`)
     } catch {

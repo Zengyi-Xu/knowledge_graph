@@ -17,6 +17,12 @@ function parseLiterature(raw: unknown): LiteratureMeta | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const o = raw as Record<string, unknown>
   const year = typeof o.year === 'number' && Number.isFinite(o.year) ? o.year : ''
+  const optional: Partial<LiteratureMeta> = {}
+  if (typeof o.zoteroKey === 'string') optional.zoteroKey = o.zoteroKey
+  if (Array.isArray(o.zoteroKeys)) optional.zoteroKeys = o.zoteroKeys.filter((key): key is string => typeof key === 'string')
+  if (typeof o.localPdf === 'string') optional.localPdf = o.localPdf
+  if (typeof o.zoteroPdfCount === 'number' && Number.isFinite(o.zoteroPdfCount)) optional.zoteroPdfCount = o.zoteroPdfCount
+  if (typeof o.zoteroAvailablePdfCount === 'number' && Number.isFinite(o.zoteroAvailablePdfCount)) optional.zoteroAvailablePdfCount = o.zoteroAvailablePdfCount
   return {
     authors: Array.isArray(o.authors) ? o.authors.filter((a): a is string => typeof a === 'string') : [],
     venue: typeof o.venue === 'string' ? o.venue : '',
@@ -29,6 +35,7 @@ function parseLiterature(raw: unknown): LiteratureMeta | undefined {
     collections: Array.isArray(o.collections)
       ? o.collections.filter((a): a is string => typeof a === 'string')
       : [],
+    ...optional,
   }
 }
 
@@ -40,6 +47,7 @@ function canonNote(n: Note) {
     type: n.type ?? 'other',
     grade: n.grade ?? '',
   }
+  if (n.aiGenerated) out.aiGenerated = true
   // 位置固定在 grade 之后、tags 之前；旧数据（无 literature）序列化结果不变
   if (n.literature !== undefined) out.literature = n.literature
   out.tags = Array.isArray(n.tags) ? [...n.tags] : []
@@ -69,6 +77,7 @@ export function parseNotes(text: string): Note[] | null {
           title: n.title as string,
           type: (n.type ?? 'other') as Note['type'],
           grade: (n.grade ?? '') as Note['grade'],
+          ...(n.aiGenerated === true ? { aiGenerated: true } : {}),
           ...(literature ? { literature } : {}),
           tags: Array.isArray(n.tags) ? (n.tags as unknown[]).filter((t): t is string => typeof t === 'string') : [],
           content: n.content as string,
@@ -90,10 +99,27 @@ export function downloadNotes(notes: Note[], filename: string): void {
   URL.revokeObjectURL(anchor.href)
 }
 
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((value, index) => sameJsonValue(value, b[index]))
+  }
+  const ar = a as Record<string, unknown>
+  const br = b as Record<string, unknown>
+  const ak = Object.keys(ar).sort()
+  const bk = Object.keys(br).sort()
+  return ak.length === bk.length && ak.every((key, index) => key === bk[index] && sameJsonValue(ar[key], br[key]))
+}
+
 export async function saveNotesToSyncFile(notes: Note[], filePath: string): Promise<string> {
   const api = window.knowledgeGraphDesktop
   if (!api) throw new Error('桌面文件同步 API 不可用')
-  const result = await api.writeSyncFile(filePath, serializeNotes(notes))
+  const serialized = serializeNotes(notes)
+  const restored = parseNotes(serialized)
+  const valid = restored !== null && sameJsonValue(JSON.parse(serialized), JSON.parse(serializeNotes(restored)))
+  if (!valid) throw new Error('同步文件序列化自检失败：已拒绝覆盖，避免丢失文献元数据')
+  const result = await api.writeSyncFile(filePath, serialized)
   return result.filePath
 }
 

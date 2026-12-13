@@ -1,47 +1,41 @@
-Windows + macOS + Linux 三端桌面版；Windows 安装包与免安装网页包同步发布。
+KnowledgeGraph 1.2.8：Windows、macOS 与 Linux 桌面版。
 
 ## 本次更新
 
-- **研究追问助手**：点「完成笔记 · 研究追问」，基于当前笔记内容生成 3 个有针对性的研究问题
-  （概念澄清 / 证据核查 / 方法审查 / 边界与反例 / 知识连接 / 下一步行动，每题附一句「为什么值得问」）。
-  回答先存为草稿，确认后才插入笔记；本地问题库在 sidecar 里逐步学习你的偏好。默认走本地模型
-  （ollama 路由，可配置），不出本机。
-- **主题分组**：每篇笔记可以归一个主题，落盘就是 `主题:<名称>` 标签；侧栏在「按类型 / 按主题」
-  两种分组间切换。命令行 `npm run topics:suggest` 生成主题建议（先 dry-run 看清单），
-  `npm run topics:apply` 才写盘。
-- **关系与大纲抽屉**：标题栏链环按钮打开右侧抽屉——**反向链接**（谁用 `[[标题]]` 引了这篇）、
-  **本文大纲**（点击跳转）、**缺失链接**（正文提到但没有的笔记）。
-- **搜索增强**：覆盖标题 / 正文 / 标签，结果里显示命中处前后一小段正文并高亮关键词。
-- **新启动面板（Windows 网页包）**：双击 `启动知识图谱.pyw` 打开小型面板——服务状态灯、
-  启动 / 停止 / 打开知识图谱 / 查看日志；关闭窗口只是最小化，「退出」才停止本次启动的服务。
-  由 Python 3 无窗口运行，不再经过 Windows Script Host；Node 仍随包附带。排错时改用
-  `启动知识图谱.cmd`（保留命令窗口，关窗即停）。
-- 其余为图谱、文献表、引用列表、移动端的细节修正。
+- **跨电脑同步保留完整文献**：普通笔记与文献笔记都包含在同步 JSON 中；文献正文、作者、期刊、DOI、Zotero 分类、
+  Zotero key、附件 id、PDF 路径与数量、AI 来源标记均可逐字段往返。覆盖同步文件前增加序列化自检，
+  发现字段丢失会拒绝写入，不再用不完整快照覆盖笔记库。
+- **PDF 阅读与划词引用**：修复部分 PDF.js 渲染兼容问题；划词摘录自动进入可折叠引用区并保存，
+  高亮须从工具栏手动开启，复制增加多通道回退。
+- **Zotero 同步**：书目同步可选择是否下载 PDF；支持选中文献批量下载、单篇标注同步；
+  Zotero 锁库时通过本机只读 API 访问，减少 database is locked 问题。
+- **编辑器与双链**：补充表格增删行列、上下标操作；改进别名与小节双链、反向链接刷新。
+- AI 助手入口暂时从 GUI 撤下，保留底层能力，避免干扰当前笔记工作流。
+
+## 文献与 PDF 的同步边界
+
+- `sync/notes.json` 包含全部普通笔记和文献笔记及其元数据，但不内嵌 PDF 二进制。
+- 同步整个 Vault 时，文献的 `.md`、索引以及 `attachments/` 中由本应用下载的 PDF 会随文件夹一起同步。
+- Zotero 自有附件仍由 Zotero 同步；`localPdf` 是本机绝对路径，Windows 路径在 Mac 上不会直接有效，
+  Mac 可重新匹配本地 PDF 或从 Zotero 打开。
 
 ## 下载
 
 | 平台 | 文件 |
 | --- | --- |
-| Windows x64 | `KnowledgeGraph-1.2.7-win-x64.exe` |
-| macOS Apple 芯片（M 系列） | `KnowledgeGraph-1.2.7-mac-arm64.dmg` |
-| macOS Intel | `KnowledgeGraph-1.2.7-mac-x64.dmg` |
-| Linux arm64（树莓派 64 位） | `KnowledgeGraph-1.2.7-linux-arm64.deb` / `KnowledgeGraph-1.2.7-linux-arm64.AppImage` |
+| macOS Apple 芯片（M 系列） | `KnowledgeGraph-1.2.8-mac-arm64.dmg` |
+| macOS Intel | `KnowledgeGraph-1.2.8-mac-x64.dmg` |
+| Windows x64 | `KnowledgeGraph-1.2.8-win-x64.exe` |
+| Linux arm64（树莓派 64 位） | `KnowledgeGraph-1.2.8-linux-arm64.deb` / `KnowledgeGraph-1.2.8-linux-arm64.AppImage` |
 
-Windows x64 仍可继续用免安装网页包；三端安装包与网页包读写同一份 vault，升级应用不会迁移或覆盖笔记。
+macOS 同时提供对应架构的 ZIP；DMG 适合常规安装。
 
-## 升级
+## Mac 升级与同步
 
-- **macOS**：先完全退出旧版（⌘Q）→ 打开新 dmg → 把 `KnowledgeGraph` 拖进「应用程序」→
-  弹出「已存在」时选「替换」。笔记库（默认 `~/Documents/知识图谱`）与设置
-  （`~/Library/Application Support/KnowledgeGraph`）都在 App 之外，替换 App 不会动它们。
-  应用未做 Apple 签名/公证：首次打开被拦时右键 App →「打开」；若提示「已损坏」，
-  执行 `xattr -cr /Applications/KnowledgeGraph.app` 再打开。
-- **Windows**：直接运行新的 `KnowledgeGraph-1.2.7-win-x64.exe` 覆盖安装。
-  免安装网页包：解压新 ZIP 覆盖旧目录即可；启动方式从 `启动知识图谱.wsf` 换成
-  双击 `启动知识图谱.pyw`（需要 Python 3；`启动知识图谱.cmd` 是窗口版）。
-- **Linux**：`sudo apt install ./KnowledgeGraph-1.2.7-linux-arm64.deb`，或替换旧的 AppImage。
+1. 主电脑等待笔记落盘后点一次「保存到同步文件」，等待同步盘在两端都完成同步。
+2. Mac 完全退出旧版（⌘Q），下载与芯片对应的新 DMG，打开后把 `KnowledgeGraph` 拖进「应用程序」并选择「替换」。
+3. 选择已同步的 Vault；如需从 JSON 恢复，使用「重新载入」读取该 Vault 的 `sync/notes.json`，不要导入外层旧副本。
+4. 首次打开若提示「无法验证开发者」，右键 App →「打开」；若提示「已损坏」，
+   执行 `xattr -cr /Applications/KnowledgeGraph.app` 后再打开。
 
-## 数据目录
-
-- Linux / macOS 默认笔记库：`~/Documents/知识图谱`；Zotero 库默认读 `~/Zotero/zotero.sqlite`。
-- Windows 笔记库由界面里选择，默认读同目录下的 vault；桌面版与网页包共用。
+替换 App 不会主动迁移或覆盖笔记库；升级与重载前仍建议备份 Vault。两端不要同时写入同一份同步文件。

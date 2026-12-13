@@ -35,7 +35,7 @@
 | `md-render` | 全冻结 | `src/components/Markdown.tsx`、`src/lib/previewTheme.ts`、`src/markdown-base.css`、`src/themes/**` | 阅读面板渲染层与样式拼装 | `test:md-render` |
 | `vault-format` | 契约冻结 | `src/lib/vaultFormat.ts` | front matter 读写与写入计划 | `test:vault`、`test:vault-e2e`、`test:vault-gate` |
 | `vault-gate` | 契约冻结 | `src/lib/vaultGate.ts` | 写入门禁：声明判定、只读范围、未知字段保留、写盘计划过滤 | `test:vault-gate` |
-| `vault-io` | 契约冻结 | `src/lib/vaultFs.ts`、`src/lib/vaultLoad.ts`、`src/lib/syncFile.ts` | vault 读写通道与同步文件封装 | `test:vault-e2e` |
+| `vault-io` | 契约冻结 | `src/lib/vaultFs.ts`、`src/lib/vaultLoad.ts`、`src/lib/syncFile.ts` | vault 读写通道与同步文件封装 | `test:vault`、`test:vault-e2e` |
 | `zotero-rules` | 契约冻结 | `src/lib/zoteroMeta.ts`、`src/lib/zoteroImport.ts`、`src/lib/zoteroSync.ts` | Zotero 分类/标签/去重/导入规则 | `test:zotero`、`test:zotero-import`、`test:zotero-e2e` |
 | `desktop-bridge` | 契约冻结 | `electron/*.cjs`、`src/types/desktop.d.ts` | 页面 ↔ 主进程的 29 个方法 + 26 个 IPC 通道 | 契约交叉校验（内置）、`test:vault-gate`、`test:web` |
 | `note-store` | 契约冻结 | `src/types/note.ts`、`src/lib/noteStore.ts` | 笔记数据模型（类型/元数据常量）与纯数据操作（缓存、合并、双链边） | `test:use-notes` |
@@ -280,3 +280,6 @@ Zotero 插件靠 uris 把引用映射回本机库条目并生成文献表，缺�
 - 2026-11-24：`desktop-bridge` 的 `readZotero` / `readZoteroMarkup` 增加 SQLite 锁库时的本机只读 API 回退，
   不再要求为全库或单篇标注同步退出 Zotero；Zotero 关闭时仍直读 SQLite。新增宿主内部 `zoteroApiReader.cjs`
   与完整分页读取，页面桥的方法数、IPC 通道数及写入 action 均不变；只有原有写入 action 能修改 Zotero。
+- 2026-12-06：`vault-io` 修复同步 JSON 重载漏掉 Zotero key、PDF 计数、`localPdf` 与 `aiGenerated`；
+  备份导入共用安全解析器，覆盖同步文件前增加全字段往返自检。`vault-io` 守护新增 `test:vault`（64 项），
+  真实 1984 篇只读演练确认字段数不下降；从当前磁盘刷新快照后重载，写入门禁 0 拦截。
